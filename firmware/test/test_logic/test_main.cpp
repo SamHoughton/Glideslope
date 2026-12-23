@@ -1139,6 +1139,36 @@ void test_short_city_and_chile_dst()
     TEST_ASSERT_EQUAL_INT(-240, Airports::utcOffsetMinutes(scl, jul));
 }
 
+void test_piece_buffer()
+{
+    // Uneven appends across the piece boundaries come out as they went in.
+    PieceBuffer b;
+    std::vector<uint8_t> want;
+    for (int i = 0; want.size() < 5000; ++i)
+    {
+        uint8_t chunk[77];
+        for (uint8_t &x : chunk) x = (uint8_t)(i * 31 + (&x - chunk));
+        b.append(chunk, sizeof(chunk));
+        want.insert(want.end(), chunk, chunk + sizeof(chunk));
+    }
+    LittleFS.wipe();
+    File f = LittleFS.open("/pieces", "w");
+    TEST_ASSERT_TRUE(b.writeTo(f));
+    f.close();
+    TEST_ASSERT_TRUE(memFiles().files["/pieces"] == want);
+    // Past its room it fails whole, and a clear makes it usable again.
+    std::vector<uint8_t> big(PieceBuffer::kPiece * PieceBuffer::kPieces + 1);
+    b.clear();
+    b.append(big.data(), big.size());
+    TEST_ASSERT_FALSE(b.ok());
+    TEST_ASSERT_EQUAL(0, b.size());
+    TEST_ASSERT_FALSE(DailyStats::writeFile(b));
+    b.clear();
+    b.append("x", 1);
+    TEST_ASSERT_TRUE(b.ok());
+    LittleFS.wipe();
+}
+
 void test_daily_stats_hardening()
 {
     LittleFS.wipe();
@@ -1153,11 +1183,15 @@ void test_daily_stats_hardening()
     DailyStats::RunwayCount rw[8];
     TEST_ASSERT_EQUAL(0, s.runways(rw, 0));
     TEST_ASSERT_EQUAL(0, s.runways(nullptr, 4));
-    std::vector<uint8_t> blob;
-    s.serialise(blob);
-    File f = LittleFS.open("/stats.bin", "w");
-    f.write(blob.data(), blob.size());
-    f.close();
+    PieceBuffer pieces;
+    s.serialise(pieces);
+    TEST_ASSERT_TRUE(pieces.ok());
+    TEST_ASSERT_FALSE(s.dirty());
+    TEST_ASSERT_EQUAL(s.serialisedSize(), pieces.size());
+    TEST_ASSERT_TRUE(pieces.size() > PieceBuffer::kPiece);   // more than one piece
+    TEST_ASSERT_TRUE(DailyStats::writeFile(pieces));
+    const std::vector<uint8_t> blob = memFiles().files["/stats.bin"];
+    TEST_ASSERT_EQUAL(pieces.size(), blob.size());
 
     static DailyStats loaded;
     loaded = DailyStats();
@@ -1354,6 +1388,7 @@ int main(int, char **)
     RUN_TEST(test_airframes_files);
     RUN_TEST(test_airframes_move);
     RUN_TEST(test_short_city_and_chile_dst);
+    RUN_TEST(test_piece_buffer);
     RUN_TEST(test_daily_stats_hardening);
     RUN_TEST(test_chunked_stream);
     RUN_TEST(test_weather_fixes);

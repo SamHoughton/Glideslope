@@ -25,6 +25,8 @@ WebServer library to avoid framework include-path issues.
 #include <esp_task_wdt.h>
 #include <esp_timer.h>
 #include <math.h>
+#include <memory>
+#include <new>
 #include "utils/HeapWatch.h"
 #include "utils/HttpRequest.h"
 #include "utils/TlsArena.h"
@@ -441,7 +443,7 @@ void WebConfig::sendHttp(WiFiClient &c, int code,
              "Content-Type: %s\r\n"
              "X-Content-Type-Options: nosniff\r\n"
              "X-Frame-Options: DENY\r\n"
-             "Referrer-Policy: no-referrer\r\n"
+             "Referrer-Policy: strict-origin-when-cross-origin\r\n"
              "Content-Length: %u\r\n"
              "Connection: close\r\n\r\n",
              code, reason, contentType, (unsigned)body.length());
@@ -454,7 +456,7 @@ void WebConfig::sendHtmlDirect(WiFiClient &c, const char *html, size_t len)
              "Content-Type: text/html; charset=utf-8\r\n"
              "X-Content-Type-Options: nosniff\r\n"
              "X-Frame-Options: DENY\r\n"
-             "Referrer-Policy: no-referrer\r\n"
+             "Referrer-Policy: strict-origin-when-cross-origin\r\n"
              "Content-Length: %u\r\n"
              "Connection: close\r\n\r\n",
              (unsigned)len);
@@ -505,8 +507,8 @@ void WebConfig::handleRoot(WiFiClient &c, bool cached)
              "Content-Encoding: gzip\r\n"
              "X-Content-Type-Options: nosniff\r\n"
              "X-Frame-Options: DENY\r\n"
-             "Referrer-Policy: no-referrer\r\n"
-             "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: blob: https://*.planespotters.net https://tile.openstreetmap.org; connect-src 'self' https://api.github.com https://raw.githubusercontent.com https://api.planespotters.net; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
+             "Referrer-Policy: strict-origin-when-cross-origin\r\n"
+             "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: blob: https://*.planespotters.net https://*.plnspttrs.net https://tile.openstreetmap.org; connect-src 'self' https://api.github.com https://raw.githubusercontent.com https://api.planespotters.net; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
              "Content-Length: %u\r\n"
              "ETag: %s\r\n"
              "Cache-Control: no-cache\r\n"
@@ -1038,14 +1040,17 @@ void WebConfig::handleAirport(WiFiClient &c, int length)
     // Check it before replacing the current pack.
     f = LittleFS.open(tmp, "r");
     if (!f) { LittleFS.remove(tmp); reply(false, "cannot read temporary pack"); return; }
-    char hbuf[4096];
-    const size_t hlen = f.readBytesUntil('\n', hbuf, sizeof(hbuf) - 1);
+    // On the heap: 4 KB here was half this task's stack.
+    const size_t hcap = (size_t)length - AirportPack::kMapBytes;   // checked above: 1 to 4096
+    std::unique_ptr<char[]> hbuf(new (std::nothrow) char[hcap + 1]);
+    if (!hbuf) { f.close(); LittleFS.remove(tmp); reply(false, "not enough memory just now, try again"); return; }
+    const size_t hlen = f.readBytesUntil('\n', hbuf.get(), hcap);
     hbuf[hlen] = '\0';
     const size_t rest = f.size() - f.position();
     f.close();
     Airport a;
     String error;
-    if (!AirportPack::parseHeader(hbuf, a, error) || rest != AirportPack::kMapBytes)
+    if (!AirportPack::parseHeader(hbuf.get(), a, error) || rest != AirportPack::kMapBytes)
     {
         LittleFS.remove(tmp);
         reply(false, error.length() ? error : String("map is the wrong size"));
@@ -1195,12 +1200,17 @@ void WebConfig::handleLogoBatch(WiFiClient &c, const Req &r)
         list[n].have = ok && Storage::size(path) == (long)LogoBook::kBytes;
         ++n;
     }
+    std::unique_ptr<uint8_t[]> logo(new (std::nothrow) uint8_t[LogoBook::kBytes]);
+    if (!logo)
+    {
+        c.print("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     size_t len = n;
     for (size_t i = 0; i < n; ++i) if (list[i].have) len += LogoBook::kBytes;
     c.printf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n"
              "Cache-Control: no-store\r\nConnection: close\r\n\r\n", (unsigned)len);
     const uint32_t startMs = millis();
-    uint8_t buf[256];
     for (size_t i = 0; i < n && c.connected() && millis() - startMs < 8000; ++i)
     {
         const uint8_t flag = list[i].have ? 1 : 0;
@@ -1208,23 +1218,17 @@ void WebConfig::handleLogoBatch(WiFiClient &c, const Req &r)
         if (!flag) continue;
         char path[24];
         snprintf(path, sizeof(path), "/logos/%s.bin", list[i].code);
-        File f = LittleFS.open(path, "r");
-        size_t sent = 0;
-        while (f && sent < LogoBook::kBytes)
+        // Read whole under the storage lock, sent after it: a slow phone
+        // must not keep the main loop from the flash.
+        size_t got = 0;
         {
-            const size_t got = f.read(buf, min(sizeof(buf), LogoBook::kBytes - sent));
-            if (got == 0) break;
-            c.write(buf, got);
-            sent += got;
+            Storage::Lock lk;
+            File f = LittleFS.open(path, "r");
+            if (f) { got = f.read(logo.get(), LogoBook::kBytes); f.close(); }
         }
-        if (f) f.close();
-        memset(buf, 0, sizeof(buf));
-        while (sent < LogoBook::kBytes)   // the file shrank under us: keep the reply's length true
-        {
-            const size_t pad = min(sizeof(buf), LogoBook::kBytes - sent);
-            c.write(buf, pad);
-            sent += pad;
-        }
+        if (got < LogoBook::kBytes) memset(logo.get() + got, 0, LogoBook::kBytes - got);   // keep the reply's length true
+        if (c.write(logo.get(), LogoBook::kBytes) != LogoBook::kBytes) break;
+        esp_task_wdt_reset();
     }
 }
 

@@ -162,7 +162,7 @@ public:
     void todayCounts(int &arrivals, int &departures);
     // Today in a sentence or two, for the evening round-up.
     void dailySummary(char *out, size_t len);
-    bool statsSnapshot(std::vector<uint8_t> &out);   // false if unchanged
+    bool statsSnapshot(PieceBuffer &out);   // false if unchanged or out of memory
     size_t statsSize();                              // bytes a snapshot needs; 0 if unchanged
     void loadStats();
 

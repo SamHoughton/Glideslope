@@ -585,7 +585,7 @@ function post(u,b){return send(u,'application/json',b?JSON.stringify(b):undefine
 function toTime(m){var h=Math.floor(m/60),n=m%60;return(h<10?'0':'')+h+':'+(n<10?'0':'')+n;}
 function toMin(t){var p=(t||'00:00').split(':');return parseInt(p[0])*60+(parseInt(p[1])||0);}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-function safePsUrl(u){try{var p=new URL(String(u||''));return p.protocol==='https:'&&(p.hostname==='planespotters.net'||p.hostname.endsWith('.planespotters.net'))?p.href:'';}catch(e){return '';}}
+function safePsUrl(u){try{var p=new URL(String(u||''));return p.protocol==='https:'&&/(^|\.)(planespotters|plnspttrs)\.net$/.test(p.hostname)?p.href:'';}catch(e){return '';}}
 var askPending=null;
 function askCodeOnce(){if(!askPending)askPending=askCode().finally(function(){askPending=null;});return askPending;}
 
@@ -753,7 +753,7 @@ $('lgu').addEventListener('click',function(){var code=$('lgc').value.trim().toUp
   if(!/^[A-Z0-9]{2,4}$/.test(code)){t.textContent='Enter the airline\'s ICAO code (e.g. CTN)';return;}
   if(!LOGO){t.textContent='Choose an image first';return;}t.textContent='Uploading…';
   send('/api/logo?code='+code,'application/octet-stream',LOGO).then(function(r){return r.json();})
-  .then(function(j){t.textContent=j.ok?'Added '+code+': it shows on the next card':'Failed: '+j.error;if(j.ok)logos();})
+  .then(function(j){t.textContent=j.ok?'Added '+code+': it shows on the next card':'Failed: '+j.error;if(j.ok){try{localStorage.removeItem('gs-logo-'+code);}catch(e){}logos();}})
   .catch(function(){t.textContent='Upload failed';});});
 logos();
 

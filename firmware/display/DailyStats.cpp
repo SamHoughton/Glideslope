@@ -49,11 +49,7 @@ namespace
         return iata ? String(iata) : icao;
     }
 
-    template <typename T> void put(std::vector<uint8_t> &v, const T &x)
-    {
-        const uint8_t *p = (const uint8_t *)&x;
-        v.insert(v.end(), p, p + sizeof(T));
-    }
+    template <typename T> void put(PieceBuffer &v, const T &x) { v.append(&x, sizeof(T)); }
     template <typename T> bool get(File &f, T &x) { return f.read((uint8_t *)&x, sizeof(T)) == sizeof(T); }
 }
 
@@ -402,29 +398,27 @@ size_t DailyStats::serialisedSize() const
            kExtraSize;
 }
 
-void DailyStats::serialise(std::vector<uint8_t> &v)
+void DailyStats::serialise(PieceBuffer &v)
 {
-    // Reserved exactly: growing it needed a second, larger block while the
-    // first was held (4.0.2 candidate crashed there with a TLS session open).
+    // In 1 KB pieces: one block of it all is often not to be had (9.2.2).
     v.clear();
-    v.reserve(serialisedSize());
     put(v, kMagic);
     put(v, (int16_t)_year); put(v, (int16_t)_day);
     put(v, _arrivals); put(v, _departures); put(v, _goArounds);
     for (uint16_t n : _arrHour) put(v, n);
     for (uint16_t n : _depHour) put(v, n);
     put(v, _seenCount); put(v, _seq);
-    v.insert(v.end(), (const uint8_t *)_seen, (const uint8_t *)_seen + sizeof(_seen));
+    v.append(_seen, sizeof(_seen));
     put(v, _nAirlines);
     for (uint8_t i = 0; i < _nAirlines; ++i)
     {
-        v.insert(v.end(), _airlines[i].code, _airlines[i].code + 4);
+        v.append(_airlines[i].code, 4);
         put(v, _airlines[i].n);
     }
     put(v, _nTypes);
     for (uint8_t i = 0; i < _nTypes; ++i)
     {
-        v.insert(v.end(), _types[i].t, _types[i].t + 6);
+        v.append(_types[i].t, 6);
         put(v, _types[i].n); put(v, _types[i].seq);
     }
     // Yesterday (added in 4.0: older files simply end before it).
@@ -433,23 +427,24 @@ void DailyStats::serialise(std::vector<uint8_t> &v)
     // The rhythm and the spotter log (GSS8: 8 runways + _windiest).
     put(v, kExtraMagicV2);
     put(v, _lastArr); put(v, _gapSum); put(v, _gapN); put(v, _tightSec); put(v, _tightMin);
-    v.insert(v.end(), _tightId, _tightId + sizeof(_tightId));
+    v.append(_tightId, sizeof(_tightId));
     for (uint16_t g : _recent) put(v, g);
     put(v, _nRecent); put(v, _nRwy);
-    v.insert(v.end(), (const uint8_t *)_rwy, (const uint8_t *)_rwy + sizeof(_rwy));
-    v.insert(v.end(), (const uint8_t *)_spots, (const uint8_t *)_spots + sizeof(_spots));
+    v.append(_rwy, sizeof(_rwy));
+    v.append(_spots, sizeof(_spots));
     put(v, _nSpots); put(v, _spotHead); put(v, _spotsToday);
     put(v, _windiest);
-    _dirty = false;
+    if (v.ok()) _dirty = false;   // out of memory: still to be saved
 }
 
-bool DailyStats::writeFile(const std::vector<uint8_t> &data)
+bool DailyStats::writeFile(const PieceBuffer &data)
 {
+    if (!data.ok() || !data.size()) return false;
     Storage::Lock lk;
     if (!Storage::mayWrite(data.size(), "today's tally")) return false;
     File f = LittleFS.open("/stats.tmp", "w");
     if (!f) return false;
-    const bool ok = f.write(data.data(), data.size()) == data.size();
+    const bool ok = data.writeTo(f);
     f.close();
     if (!ok) { LittleFS.remove("/stats.tmp"); return false; }
     if (!LittleFS.rename("/stats.tmp", kPath)) { LittleFS.remove("/stats.tmp"); return false; }

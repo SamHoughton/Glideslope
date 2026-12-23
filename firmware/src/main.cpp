@@ -471,13 +471,14 @@ static void saveStats()
     if (Storage::paused()) return;   // safe mode: the tally stays in memory
     const size_t need = g_display.statsSize();
     if (!need) return;
-    if (ESP.getMaxAllocHeap() < need + 4096)
+    // In 1 KB pieces (9.2.2): the total matters, not the largest block.
+    if (ESP.getFreeHeap() < need + 8192)
     {
         Log.println("Stats: no room to save now, trying again in 5 minutes");
         return;
     }
-    std::vector<uint8_t> data;
-    if (g_display.statsSnapshot(data) && !DailyStats::writeFile(data))
+    PieceBuffer data;
+    if (!g_display.statsSnapshot(data) || !DailyStats::writeFile(data))
         Log.println("Stats: could not save");
 }
 

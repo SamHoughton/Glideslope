@@ -18,6 +18,7 @@ day's count; resets at local midnight.
 #include <Arduino.h>
 #include <vector>
 #include "models/StateVector.h"
+#include "utils/PieceBuffer.h"
 #include "display/LogbookTypes.h"
 
 class DailyStats
@@ -105,9 +106,9 @@ public:
     // Persistence (LittleFS must be mounted). serialise() is quick and is
     // called under the display lock; the file write happens outside it.
     bool dirty() const { return _dirty; }
-    void serialise(std::vector<uint8_t> &out);
+    void serialise(PieceBuffer &out);   // out.ok() is false if memory ran out
     size_t serialisedSize() const;   // exactly what serialise() writes (~7 KB)
-    static bool writeFile(const std::vector<uint8_t> &data);
+    static bool writeFile(const PieceBuffer &data);
     void load();
 
 private:

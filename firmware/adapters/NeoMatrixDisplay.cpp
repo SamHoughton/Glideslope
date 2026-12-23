@@ -441,12 +441,12 @@ size_t NeoMatrixDisplay::statsSize()
     return _stats.dirty() ? _stats.serialisedSize() : 0;
 }
 
-bool NeoMatrixDisplay::statsSnapshot(std::vector<uint8_t> &out)
+bool NeoMatrixDisplay::statsSnapshot(PieceBuffer &out)
 {
     Lock l(_lock);
     if (!_stats.dirty()) return false;
     _stats.serialise(out);
-    return true;
+    return out.ok();
 }
 
 void NeoMatrixDisplay::loadStats()

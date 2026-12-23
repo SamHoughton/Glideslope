@@ -34,6 +34,23 @@ phone alerts) were finished alongside 4.0's and shipped together as 4.0.0.
   does (one request at a time, 150 ms each by default, board-sized
   collections), for measuring.
 
+**Fixes**
+- The day's tally is saved in 1 KB pieces. It needed about 11 KB in one
+  block, which the memory often lacks after days of running, so a self-heal
+  restart could lose the latest counts.
+- An altitude is corrected to the airport's pressure once, not again each
+  time a position is carried forward between fetches.
+- The web page starts when Wi-Fi comes up after the board does (a router
+  slower to start after a power cut).
+- A logo you replace shows in the sticker book straight away, in the browser
+  you sent it from.
+
+**Hardening**
+- The flash stores, settings and requests between tasks are locked; web
+  requests are bounded in size and time; wrong codes are slowed down; the
+  page is sent with a content security policy; a one-tap update must carry
+  the version asked for.
+
 ## 9.2.1 (11 Nov 2026)
 
 9.2.0 was not released on its own: its redesign comes with this release.
