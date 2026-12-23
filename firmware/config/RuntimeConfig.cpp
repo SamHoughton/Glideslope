@@ -9,6 +9,8 @@ Compile-time defaults come from UserConfiguration.h and TimingConfiguration.h.
 #include "config/TimingConfiguration.h"
 #include "config/APIConfiguration.h"
 #include <Preferences.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
 
 // NVS namespace (≤15 chars)
 static constexpr const char *kNS = "fw_cfg";
@@ -16,33 +18,35 @@ static constexpr const char *kNS = "fw_cfg";
 // Global instance — default-initialised to zeros; loadConfig() fills it.
 RuntimeConfig g_config;
 volatile uint32_t g_configSeq = 0;
+static portMUX_TYPE s_cfgMux = portMUX_INITIALIZER_UNLOCKED;
 
 void configCommit(const RuntimeConfig &next)
 {
-    ++g_configSeq;   // odd: a write is under way
-    __sync_synchronize();
+    portENTER_CRITICAL(&s_cfgMux);
+    ++g_configSeq;
     g_config = next;
-    __sync_synchronize();
-    ++g_configSeq;   // even: settled
+    ++g_configSeq;
+    portEXIT_CRITICAL(&s_cfgMux);
+}
+
+void configSnapshot(RuntimeConfig &out)
+{
+    portENTER_CRITICAL(&s_cfgMux);
+    out = g_config;
+    portEXIT_CRITICAL(&s_cfgMux);
 }
 
 RuntimeConfig configSnapshot()
 {
     RuntimeConfig copy;
-    for (;;)
-    {
-        const uint32_t before = g_configSeq;
-        __sync_synchronize();
-        copy = g_config;
-        __sync_synchronize();
-        if (!(before & 1) && before == g_configSeq) return copy;
-        delay(1);
-    }
+    configSnapshot(copy);
+    return copy;
 }
 
 // Write all compile-time defaults into c.
 static void applyDefaults(RuntimeConfig &c)
 {
+    memset(&c, 0, sizeof(c));
     c.center_lat                    = UserConfiguration::CENTER_LAT;
     c.center_lon                    = UserConfiguration::CENTER_LON;
     c.home_lat                      = 0;
@@ -85,6 +89,7 @@ static void applyDefaults(RuntimeConfig &c)
     c.opensky_priority               = false;
     c.use_community_feeds            = true;
     c.ntfy_topic[0]                  = '\0';
+    c.ntfy_token[0]                  = '\0';
     c.notify_mask                    = 0x15F;  // all events but the round-up (once a topic is set)
     c.quiet_alerts                   = true;
     c.quiet_start_minutes            = 23 * 60;   // after the 22:30 round-up
@@ -295,15 +300,21 @@ void saveConfig()
 
 void resetConfig()
 {
-    RuntimeConfig next;
+    RuntimeConfig prev = configSnapshot();
+    RuntimeConfig next{};
     applyDefaults(next);
+    // Preserve API credentials entered via the web UI (see RuntimeConfig.h).
+    if (prev.opensky_client_id[0])     strlcpy(next.opensky_client_id,     prev.opensky_client_id,     sizeof(next.opensky_client_id));
+    if (prev.opensky_client_secret[0]) strlcpy(next.opensky_client_secret, prev.opensky_client_secret, sizeof(next.opensky_client_secret));
+    if (prev.aeroapi_key[0])           strlcpy(next.aeroapi_key,           prev.aeroapi_key,           sizeof(next.aeroapi_key));
     configCommit(next);
     saveConfig();
 }
 
 bool isNightActive()
 {
-    if (!g_config.night_mode_enabled)
+    const RuntimeConfig cfg = configSnapshot();
+    if (!cfg.night_mode_enabled)
         return false;
 
     time_t utcNow = time(nullptr);
@@ -311,7 +322,7 @@ bool isNightActive()
         return false;
 
     // Dusk to dawn: the sun more than 4 degrees below the horizon.
-    if (g_config.night_follow_sun)
+    if (cfg.night_follow_sun)
         return Sky::sunElevation(g_airport.lat, g_airport.lon, utcNow) < -4.0f;
 
     // Local time via the TZ rule set at boot (kLocalTimeZone), so the
@@ -321,8 +332,8 @@ bool isNightActive()
         return false;
 
     int nowMin   = tmBuf.tm_hour * 60 + tmBuf.tm_min;
-    int startMin = (int)g_config.night_start_minutes;
-    int endMin   = (int)g_config.night_end_minutes;
+    int startMin = (int)cfg.night_start_minutes;
+    int endMin   = (int)cfg.night_end_minutes;
 
     if (startMin <= endMin)
         return (nowMin >= startMin && nowMin < endMin);  // same-day window
@@ -332,10 +343,11 @@ bool isNightActive()
 
 float nightLevel()
 {
-    if (!g_config.night_mode_enabled) return 0;
+    const RuntimeConfig cfg = configSnapshot();
+    if (!cfg.night_mode_enabled) return 0;
     const time_t t = time(nullptr);
     if (t < 946684800L) return 0;
-    if (!g_config.night_follow_sun) return isNightActive() ? 1 : 0;
+    if (!cfg.night_follow_sun) return isNightActive() ? 1 : 0;
     const float e = Sky::sunElevation(g_airport.lat, g_airport.lon, t);
     const float k = (2.0f - e) / 8.0f;
     return k < 0 ? 0 : (k > 1 ? 1 : k);

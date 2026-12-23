@@ -1,5 +1,6 @@
 #include "display/ApproachModel.h"
 #include "config/Airport.h"
+#include "utils/GeoUtils.h"
 #include <math.h>
 
 namespace
@@ -19,7 +20,7 @@ namespace
     // Local flat-earth offset in km of (lat, lon) from (lat0, lon0): x east, y north.
     void offsetKm(double lat0, double lon0, double lat, double lon, float &x, float &y)
     {
-        x = (float)((lon - lon0) * cos(lat0 * M_PI / 180.0) * 111.32);
+        x = (float)(wrapDeltaLon(lon - lon0) * cos(lat0 * M_PI / 180.0) * 111.32);
         y = (float)((lat - lat0) * 110.574);
     }
 
@@ -40,14 +41,15 @@ ApproachStatus ApproachModel::evaluate(const FlightInfo &f)
     const bool  arriving  = AirportPack::isHome(f.destination);
     const bool  departing = AirportPack::isHome(f.origin);
     const float alt       = isnan(f.baro_altitude) ? NAN : (float)f.baro_altitude;
+    const float agl       = isnan(alt) ? NAN : alt - (float)g_airport.elevFt;
     const float vr        = isnan(f.vertical_rate) ? 0.0f : (float)f.vertical_rate;
     const float gsKt      = isnan(f.velocity) ? NAN : (float)f.velocity;
     const float track     = isnan(f.heading) ? NAN : (float)f.heading;
 
-    // Arrival on final: track lined up with a runway, ahead of its threshold, low enough.
+    // Arrival on final: track lined up with a runway, ahead of its threshold, low enough (AGL).
     // Without route data, a low descending aircraft lined up counts too.
-    const bool maybeArrival = arriving || (!departing && !isnan(alt) && alt < 4000 && vr < -300);
-    if (maybeArrival && !isnan(track) && (isnan(alt) || alt < kApproachMaxFt))
+    const bool maybeArrival = arriving || (!departing && !isnan(agl) && agl < 4000 && vr < -300);
+    if (maybeArrival && !isnan(track) && (isnan(agl) || agl < kApproachMaxFt))
     {
         const RunwayEnd *best = nullptr;
         float bestAlong = 0, bestCross = 1e9f;
@@ -73,7 +75,7 @@ ApproachStatus ApproachModel::evaluate(const FlightInfo &f)
             strlcpy(s.runway, best->name, sizeof(s.runway));
             s.distKm   = bestAlong < 0 ? 0 : bestAlong;
             s.progress = clamp01(1.0f - s.distKm / kStripRangeKm);
-            const bool down = bestAlong < 0.3f || (!isnan(alt) && alt < 150);
+            const bool down = bestAlong < 0.3f || (!isnan(agl) && agl < 150);
             s.phase  = down ? ApproachStatus::Landing : ApproachStatus::Approach;
             if (!isnan(gsKt) && gsKt > 30)
                 s.etaSec = s.distKm * 1000.0f / (gsKt * 0.514444f);

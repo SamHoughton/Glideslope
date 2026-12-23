@@ -230,12 +230,12 @@ AircraftSprites::Livery AircraftSprites::liveryFor(const FlightInfo &f, Rgb acce
                 Livery l;
                 Rgb *parts[] = {&l.body, &l.belly, &l.stripe, &l.tail, &l.accent, &l.engine};
                 for (int i = 0; i < 6; ++i) *parts[i] = Rgb{r.rgb[i][0], r.rgb[i][1], r.rgb[i][2]};
-                l.freighter = isCargo(codes[0]);
+                l.freighter = isCargo(code) || isCargo(codes[0]) || isCargo(codes[2]);
                 return l;
             }
     }
     Livery l(accent);
-    l.freighter = isCargo(codes[0]);
+    l.freighter = isCargo(codes[0]) || isCargo(codes[2]);
     return l;
 }
 AircraftSprites::Kind AircraftSprites::classify(const String &icaoType, bool &known)

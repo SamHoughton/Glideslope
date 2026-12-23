@@ -20,6 +20,7 @@ import os
 import http.client
 import pickle
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -63,7 +64,7 @@ def grab(base):
 
 
 def start(base, look):
-    url = base + '/api/demo/showcase' + (f'?look={look}' if look else '')
+    url = base + '/api/demo/showcase' + (f'?look={urllib.parse.quote(look, safe="")}' if look else '')
     for _ in range(3):
         try:
             urllib.request.urlopen(urllib.request.Request(url, data=b'', method='POST', headers=POST_HEADERS), timeout=10).read()
@@ -84,6 +85,8 @@ def record(base, look):
             if samples: break      # the showcase is over
             continue               # not started yet
         samples[ms] = px
+    if not samples:
+        raise SystemExit('no showcase frames received from board')
     print(f'{len(samples)} frames over {max(samples) / 1000:.1f} s')
     return sorted(samples.items())
 
@@ -138,7 +141,7 @@ def main():
     ap.add_argument('--fps', type=float, default=20)   # 50 ms: GIF times are in 10 ms steps
     ap.add_argument('--reuse', action='store_true', help='re-render the last recording')
     a = ap.parse_args()
-    base = 'http://' + a.host
+    base = a.host.rstrip('/') if '://' in a.host else 'http://' + a.host.rstrip('/')
     cache = ROOT / 'tools' / '.cache' / 'showcase_frames.pickle'
     if a.reuse and cache.exists():
         samples = pickle.loads(cache.read_bytes())
@@ -146,6 +149,8 @@ def main():
         samples = record(base, a.look)
         cache.parent.mkdir(exist_ok=True)
         cache.write_bytes(pickle.dumps(samples))
+    if not samples:
+        raise SystemExit('no frames in showcase recording')
 
     end = min(END, samples[-1][0] / 1000)
     frames, durs = [], []
@@ -155,6 +160,8 @@ def main():
         frames.append(at(samples, t))
         durs.append(int(step * 1000))
         t += step
+    if not frames:
+        raise SystemExit('recording too short to produce any GIF frames')
     durs[-1] = 1500
 
     # Merge identical neighbours, then render.
@@ -182,7 +189,8 @@ def main():
     def route_lit(px):
         return sum(((v >> 11) & 31) + ((v >> 5) & 63) // 2 + (v & 31)
                    for y in range(13, 22) for v in px[y * W + 62:y * W + 128])
-    card = max((px for ms, px in samples if 2500 <= ms <= 8500), key=route_lit)
+    card_candidates = [px for ms, px in samples if 2500 <= ms <= 8500]
+    card = max(card_candidates, key=route_lit) if card_candidates else samples[0][1]
     led_render(to_image(card), cell=6, pad=20).save(Path(a.out).with_name('showcase-card.png'))
 
 

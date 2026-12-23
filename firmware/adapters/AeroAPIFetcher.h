@@ -25,4 +25,5 @@ private:
     // (HTTPC_ERROR_CONNECTION_REFUSED) when the heap is fragmented.
     WiFiClientSecure _client;
     bool             _configured = false;
+    unsigned long    _restUntil  = 0;
 };

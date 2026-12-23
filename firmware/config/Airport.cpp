@@ -17,6 +17,7 @@ namespace
         strlcpy(a.iata, "LHR", sizeof(a.iata));
         strlcpy(a.name, "HEATHROW", sizeof(a.name));
         a.lat = 51.4700;  a.lon = -0.4543;
+        a.elevFt = 83;    a.transAltFt = 6000;
         strlcpy(a.tz, "GMT0BST,M3.5.0/1,M10.5.0", sizeof(a.tz));
         // Landing thresholds, within ~100 m: good enough to pick a runway and
         // estimate time to touchdown.
@@ -47,6 +48,18 @@ namespace
         strlcpy(dst, src ? src : "", len);
         for (char *p = dst; *p; ++p) *p = toupper((unsigned char)*p);
     }
+
+    bool allAlnum(const char *s)
+    {
+        if (!s || !s[0]) return false;
+        for (; *s; ++s) if (!isalnum((unsigned char)*s)) return false;
+        return true;
+    }
+
+    bool validLatLon(double lat, double lon)
+    {
+        return isfinite(lat) && isfinite(lon) && lat >= -89.9 && lat <= 89.9 && lon >= -180.0 && lon <= 180.0;
+    }
 }
 
 bool AirportPack::parseHeader(const char *json, Airport &a, String &error)
@@ -61,6 +74,12 @@ bool AirportPack::parseHeader(const char *json, Airport &a, String &error)
     copyUpper(a.name, sizeof(a.name), doc["name"] | "");
     a.lat = doc["lat"] | NAN;
     a.lon = doc["lon"] | NAN;
+    const int elev = doc["elev"] | 0;
+    a.elevFt = (int16_t)(elev < -1500 ? -1500 : (elev > 16000 ? 16000 : elev));
+    const int defaultTa = (a.icao[0] == 'K' || a.icao[0] == 'C' ||
+                           (a.icao[0] == 'P' && (a.icao[1] == 'A' || a.icao[1] == 'H'))) ? 18000 : 6000;
+    const int ta = doc["ta"] | defaultTa;
+    a.transAltFt = (int16_t)(ta < 3000 ? 3000 : (ta > 25000 ? 25000 : ta));
     strlcpy(a.tz, doc["tz"] | "UTC0", sizeof(a.tz));
     a.lhrAlternation = doc["alternation"] | false;
     a.londonSkyline  = strcmp(doc["skyline"] | "generic", "london") == 0;
@@ -72,7 +91,11 @@ bool AirportPack::parseHeader(const char *json, Airport &a, String &error)
         RunwayEnd &e = a.runways[a.runwayCount];
         copyUpper(e.name, sizeof(e.name), r["n"] | "");
         e.lat = r["lat"] | NAN;  e.lon = r["lon"] | NAN;  e.course = r["crs"] | NAN;
-        if (e.name[0] && !isnan(e.lat) && !isnan(e.lon) && !isnan(e.course)) ++a.runwayCount;
+        if (allAlnum(e.name) && validLatLon(e.lat, e.lon) && isfinite(e.course))
+        {
+            e.course = fmodf(fmodf(e.course, 360.0f) + 360.0f, 360.0f);
+            ++a.runwayCount;
+        }
     }
     for (JsonObject h : doc["holds"].as<JsonArray>())
     {
@@ -80,29 +103,35 @@ bool AirportPack::parseHeader(const char *json, Airport &a, String &error)
         HoldFix &f = a.holds[a.holdCount];
         copyUpper(f.name, sizeof(f.name), h["n"] | "");
         f.lat = h["lat"] | NAN;  f.lon = h["lon"] | NAN;
-        if (f.name[0] && !isnan(f.lat) && !isnan(f.lon)) ++a.holdCount;
+        if (allAlnum(f.name) && validLatLon(f.lat, f.lon)) ++a.holdCount;
     }
     a.builtIn = false;
 
-    if (strlen(a.icao) != 4)                         { error = "missing ICAO code"; return false; }
-    if (isnan(a.lat) || isnan(a.lon))                { error = "missing airport position"; return false; }
+    if (strlen(a.icao) != 4 || !allAlnum(a.icao))    { error = "missing ICAO code"; return false; }
+    if (a.iata[0] && (strlen(a.iata) != 3 || !allAlnum(a.iata))) a.iata[0] = '\0';
+    if (!validLatLon(a.lat, a.lon))                  { error = "missing airport position"; return false; }
     if (a.runwayCount == 0)                          { error = "no runways"; return false; }
-    if (!(a.mapN > a.mapS) || !(a.mapE > a.mapW))    { error = "bad map bounds"; return false; }
+    if (!validLatLon(a.mapN, a.mapW) || !validLatLon(a.mapS, a.mapE) ||
+        !(a.mapN > a.mapS) || !(a.mapE > a.mapW))    { error = "bad map bounds"; return false; }
     if (!a.name[0]) strlcpy(a.name, a.icao, sizeof(a.name));
     return true;
 }
 
 void AirportPack::load()
 {
+    free(s_map);
+    s_map = nullptr;
     heathrow(g_airport);
     File f = LittleFS.open(kPath, "r");
     if (!f) { Log.println("Airport: Heathrow (built in)"); return; }
 
-    String header = f.readStringUntil('\n');
+    char hbuf[4096];
+    const size_t hlen = f.readBytesUntil('\n', hbuf, sizeof(hbuf) - 1);
+    hbuf[hlen] = '\0';
     Airport a;
     String error;
     uint8_t *map = (uint8_t *)malloc(kMapBytes);
-    const bool ok = map && parseHeader(header.c_str(), a, error) &&
+    const bool ok = map && parseHeader(hbuf, a, error) &&
                     f.read(map, kMapBytes) == kMapBytes;
     f.close();
     if (!ok)

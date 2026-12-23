@@ -8,6 +8,11 @@ namespace
 
 void TrafficTracker::update(const std::vector<TrafficPoint> &points, unsigned long now)
 {
+    // Evict stale contacts first so newly arriving aircraft are not dropped when full.
+    for (auto it = _tracked.begin(); it != _tracked.end(); )
+        it = (now - it->posMs > kForgetMs) ? _tracked.erase(it) : std::next(it);
+
+    if (_tracked.capacity() < (size_t)kMax && !points.empty()) _tracked.reserve(kMax);
     for (const TrafficPoint &p : points)
     {
         if (isnan(p.lat) || isnan(p.lon)) continue;
@@ -38,7 +43,4 @@ void TrafficTracker::update(const std::vector<TrafficPoint> &points, unsigned lo
             t->trailMs = now;
         }
     }
-
-    for (auto it = _tracked.begin(); it != _tracked.end(); )
-        it = (now - it->posMs > kForgetMs) ? _tracked.erase(it) : std::next(it);
 }

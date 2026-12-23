@@ -66,6 +66,7 @@ Result visitOpen(Store &store, uint32_t icao24, uint16_t today, const char *reg,
 
 Result visit(Store &store, uint32_t icao24, uint16_t today, const char *reg, const char *type, const char *op, bool close)
 {
+    Storage::Lock lk;
     const Result r = visitOpen(store, icao24, today, reg, type, op);
     if (close) store.done();
     return r;
@@ -82,11 +83,11 @@ struct Handle
 {
     File f;
     bool on = false;
-    bool open(const char *path)
+    bool open(const char *path, bool readOnly = false)
     {
         close();
         if (!LittleFS.exists(path)) return false;
-        f = LittleFS.open(path, "r+");
+        f = LittleFS.open(path, readOnly ? "r" : "r+");
         return on = (bool)f;
     }
     bool create(const char *path)
@@ -107,12 +108,12 @@ struct Handle
 {
     int fd = -1;
     static void full(const char *path, char *out, size_t len) { snprintf(out, len, "%s%s", Storage::kMount, path); }
-    bool open(const char *path)
+    bool open(const char *path, bool readOnly = false)
     {
         close();
         char p[40];
         full(path, p, sizeof(p));
-        fd = ::open(p, O_RDWR);
+        fd = ::open(p, readOnly ? O_RDONLY : O_RDWR);
         return fd >= 0;
     }
     bool create(const char *path)
@@ -177,11 +178,15 @@ struct FileStore : Store
         at = -1;
         char path[16];
         pathOf(file, path, sizeof(path));
-        if (h.open(path)) { at = (int32_t)file; return true; }
+        const uint32_t wantBytes = slotsIn(file) * sizeof(Slot);
+        const long sz = Storage::size(path);
+        if (sz == (long)wantBytes && h.open(path)) { at = (int32_t)file; return true; }
+        // Missing, or truncated by a power cut mid-create: treat as empty on read, recreate on write.
+        if (sz >= 0 && sz != (long)wantBytes) LittleFS.remove(path);
         missing = !Storage::exists(path);
         if (!make || !missing) return false;
         if (!Storage::exists(kDir)) LittleFS.mkdir(kDir);
-        if (!createEmpty(h, path, slotsIn(file) * sizeof(Slot))) return false;
+        if (!createEmpty(h, path, wantBytes)) return false;
         at = (int32_t)file;
         return true;
     }
@@ -226,66 +231,96 @@ Store &fileStore() { return s_store; }
 bool needsMove() { return Storage::size(kOldPath) >= 0; }
 bool ready()
 {
+    Storage::Lock lk;
     if (s_ready < 0) s_ready = needsMove() ? 0 : 1;
     return s_ready == 1;
 }
 
 bool migrate()
 {
-    long size = Storage::size(kOldPath);
-    s_count = UINT32_MAX;   // counted again when next asked
-    if (size < 0) { s_ready = 1; return true; }
-    s_ready = 0;
-    fileStore().done();
-    if (size > (long)(kSlots * sizeof(Slot))) size = (long)(kSlots * sizeof(Slot));
-    size -= size % (long)sizeof(Slot);
+    long size;
+    {
+        Storage::Lock lk;
+        size = Storage::size(kOldPath);
+        s_count = UINT32_MAX;   // counted again when next asked
+        if (size < 0) { s_ready = 1; return true; }
+        s_ready = 0;
+        fileStore().done();
+        if (size > (long)(kSlots * sizeof(Slot))) size = (long)(kSlots * sizeof(Slot));
+        size -= size % (long)sizeof(Slot);
+        if (!Storage::exists(kDir)) LittleFS.mkdir(kDir);
+    }
     Log.printf("Airframes: moving the collection into block-sized files (%ld KB to go)\n", size / 1024);
-    if (!Storage::exists(kDir)) LittleFS.mkdir(kDir);
-    Handle from, to;
     while (size > 0)
     {
-        // The last file's worth still in the old file: copied whole, then
-        // cut off it. (Stopped part-way, the old file still holds it, so it
-        // is copied again.)
-        const uint32_t file = fileOf((uint32_t)(size / sizeof(Slot)) - 1);
-        const uint32_t start = file * kSlotsPerFile * sizeof(Slot);
-        const uint32_t bytes = (uint32_t)size - start, whole = slotsIn(file) * sizeof(Slot);
-        if (!Storage::mayWrite(whole, "the airframe collection's move")) return false;
-        char path[16];
-        pathOf(file, path, sizeof(path));
-        bool ok = from.open(kOldPath) && to.create(path);
-        uint8_t buf[256];
-        for (uint32_t at = 0; ok && at < bytes; at += sizeof(buf))
+        bool stepOk = false;
+        uint32_t start = 0;
+        char path[16] = "";
         {
-            const size_t n = bytes - at < sizeof(buf) ? bytes - at : sizeof(buf);
-            ok = from.readAt(start + at, buf, n) && to.writeAt(at, buf, n);
+            Storage::Lock lk;
+            // The last file's worth still in the old file: copied whole, then
+            // cut off it. (Stopped part-way, the old file still holds it, so it
+            // is copied again.)
+            const uint32_t file = fileOf((uint32_t)(size / sizeof(Slot)) - 1);
+            start = file * kSlotsPerFile * sizeof(Slot);
+            const uint32_t bytes = (uint32_t)size - start, whole = slotsIn(file) * sizeof(Slot);
+            if (!Storage::mayWrite(whole, "the airframe collection's move")) return false;
+            pathOf(file, path, sizeof(path));
+            Handle from, to;
+            bool ok = from.open(kOldPath, true) && to.create(path);
+            uint8_t buf[256];
+            for (uint32_t at = 0; ok && at < bytes; at += sizeof(buf))
+            {
+                const size_t n = bytes - at < sizeof(buf) ? bytes - at : sizeof(buf);
+                ok = from.readAt(start + at, buf, n) && to.writeAt(at, buf, n);
+            }
+            const Slot empty;
+            for (uint32_t at = bytes; ok && at < whole; at += sizeof(Slot)) ok = to.writeAt(at, &empty, sizeof(empty));
+            from.close();
+            to.close();
+            if (!ok || Storage::size(path) != (long)whole || !Handle::truncate(kOldPath, start))
+            {
+                LittleFS.remove(path);
+                Log.printf("Airframes: could not move %s; the collection waits\n", path);
+                return false;
+            }
+            // Truncating the old file just freed its block: refresh Storage's
+            // estimate so the next shard is not wrongly refused mid-move.
+            Storage::recount();
+            stepOk = true;
         }
-        const Slot empty;
-        for (uint32_t at = bytes; ok && at < whole; at += sizeof(Slot)) ok = to.writeAt(at, &empty, sizeof(empty));
-        from.close();
-        to.close();
-        if (!ok || Storage::size(path) != (long)whole || !Handle::truncate(kOldPath, start))
-        {
-            Log.printf("Airframes: could not move %s; the collection waits\n", path);
-            return false;
-        }
+        if (!stepOk) return false;
         size = (long)start;
         delay(1);
     }
-    LittleFS.remove(kOldPath);
-    Storage::recount();
-    s_ready = 1;
+    {
+        Storage::Lock lk;
+        LittleFS.remove(kOldPath);
+        Storage::recount();
+        s_ready = 1;
+    }
     Log.println("Airframes: collection moved");
     return true;
 }
 
-Scan::Scan() : _oldSize(Storage::size(kOldPath)) {}
-Scan::~Scan() { delete _h; }
+Scan::Scan()
+{
+    Storage::Lock lk;
+    _oldSize = Storage::size(kOldPath);
+}
+Scan::~Scan()
+{
+    Storage::Lock lk;
+    delete _h;
+}
 
 size_t Scan::next(Slot *out, size_t n)
 {
+    Storage::Lock lk;
     if (_i >= kSlots || !n) return 0;
     if (!_h && !(_h = new (std::nothrow) Handle)) return 0;
+    // Re-check old file size in case migrate() advanced between chunks.
+    if (_oldSize > 0) _oldSize = Storage::size(kOldPath);
     // Slots the old file still holds come from it (a move not finished).
     const bool old = _oldSize > 0 && (long)((_i + 1) * sizeof(Slot)) <= _oldSize;
     const int32_t want = old ? -2 : (int32_t)fileOf(_i);
@@ -297,7 +332,7 @@ size_t Scan::next(Slot *out, size_t n)
         char path[24];
         if (old) strlcpy(path, kOldPath, sizeof(path));
         else     pathOf((uint32_t)want, path, sizeof(path));
-        _missing = !_h->open(path);   // not made yet: empty slots
+        _missing = !_h->open(path, true);   // read-only; not made yet: empty slots
         _open = want;
     }
     const bool ok = !_missing && _h->readAt(old ? _i * sizeof(Slot) : offsetOf(_i), out, k * sizeof(Slot));
@@ -309,13 +344,17 @@ size_t Scan::next(Slot *out, size_t n)
 
 uint32_t count()
 {
-    if (s_count != UINT32_MAX) return s_count;
+    {
+        Storage::Lock lk;
+        if (s_count != UINT32_MAX) return s_count;
+    }
     Scan scan;
     Slot buf[16];
     uint32_t n = 0;
     for (size_t got; (got = scan.next(buf, 16)) > 0;)
         for (size_t i = 0; i < got; ++i) n += buf[i].key != 0;
-    s_count = n;
+    Storage::Lock lk;
+    if (s_ready == 1) s_count = n;
     return n;
 }
 

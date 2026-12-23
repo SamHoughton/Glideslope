@@ -41,6 +41,8 @@ struct Airport
     char      iata[4];
     char      name[17];        // short, upper case: "HEATHROW", "SAN FRANCISCO"
     double    lat, lon;        // reference point
+    int16_t   elevFt;          // field elevation, feet MSL (83 for Heathrow)
+    int16_t   transAltFt;      // transition altitude, feet (6000 UK/EU, 18000 US/CA)
     char      tz[48];          // POSIX TZ rule for local time
     RunwayEnd runways[kMaxRunways];
     uint8_t   runwayCount;

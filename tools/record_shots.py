@@ -35,6 +35,8 @@ STILLS = {'globe.png': 19.5, 'map.png': 23.0, 'arrivals.png': 29.0, 'weather.png
 
 
 def save_gif(frames, path, fps=20):
+    if not frames:
+        raise SystemExit(f'no frames captured for {path.name}')
     rendered = [rd.led_render(rd.to_image(px), cell=4, pad=10) for px in frames]
     pal = rendered[len(rendered) // 2].quantize(colors=160, method=Image.Quantize.MEDIANCUT)
     images = [im.quantize(palette=pal, dither=Image.Dither.NONE) for im in rendered]
@@ -91,8 +93,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('host')
     a = ap.parse_args()
-    base = 'http://' + a.host
+    base = a.host.rstrip('/') if '://' in a.host else 'http://' + a.host.rstrip('/')
     samples = pickle.loads((ROOT / 'tools' / '.cache' / 'showcase_frames.pickle').read_bytes())
+    if not samples:
+        raise SystemExit('showcase_frames.pickle is empty')
 
     for name, (t0, t1) in CLIPS.items():
         save_gif(clip(samples, t0, t1), DOCS / name)
@@ -102,7 +106,10 @@ def main():
 
     post(base, '/api/demo/squawk')
     time.sleep(1.2)
-    rd.led_render(rd.to_image(live(base, 0.3)[-1]), cell=6, pad=12).save(DOCS / 'squawk.png')
+    squawk_frames = live(base, 0.3)
+    if not squawk_frames:
+        raise SystemExit('no frames received from board for squawk.png')
+    rd.led_render(rd.to_image(squawk_frames[-1]), cell=6, pad=12).save(DOCS / 'squawk.png')
     print('wrote squawk.png')
     time.sleep(12)   # let the alert finish
     post(base, '/api/demo/splash')

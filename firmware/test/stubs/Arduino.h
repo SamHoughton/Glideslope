@@ -144,6 +144,7 @@ public:
     virtual int available() = 0;
     virtual int read() = 0;
     virtual int peek() = 0;
+    virtual void flush() {}
     void setTimeout(unsigned long) {}
     size_t readBytes(char *buf, size_t n)
     {
@@ -155,10 +156,18 @@ public:
     bool find(const char *target)
     {
         const size_t n = strlen(target);
+        if (n == 0) return true;
         size_t m = 0;
         for (int c; (c = read()) >= 0;)
         {
-            m = (c == target[m]) ? m + 1 : (c == target[0] ? 1 : 0);
+            while (m > 0 && (unsigned char)c != (unsigned char)target[m])
+            {
+                // Longest proper prefix of target[0..m-1] that is a suffix of target[0..m-1].
+                size_t k = m - 1;
+                while (k > 0 && memcmp(target, target + (m - k), k) != 0) --k;
+                m = k;
+            }
+            if ((unsigned char)c == (unsigned char)target[m]) ++m;
             if (m == n) return true;
         }
         return false;

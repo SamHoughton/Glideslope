@@ -71,9 +71,12 @@ public:
             // AeroAPI uses operator long name); keep whichever the primary already found.
             if (outInfo.airline_display_name_full.length() == 0 && secondary.airline_display_name_full.length())
                 outInfo.airline_display_name_full = secondary.airline_display_name_full;
-            // Only backfill registration/type from AeroAPI if hexdb left them empty
+            // Only backfill registration/type/display name/scheduled_on from secondary
             if (outInfo.registration.length()  == 0) outInfo.registration  = secondary.registration;
             if (outInfo.aircraft_code.length() == 0) outInfo.aircraft_code = secondary.aircraft_code;
+            if (outInfo.aircraft_display_name_short.length() == 0 && secondary.aircraft_display_name_short.length())
+                outInfo.aircraft_display_name_short = secondary.aircraft_display_name_short;
+            if (secondary.scheduled_on) outInfo.scheduled_on = secondary.scheduled_on;
         }
 
         return primaryOk || secondaryOk;

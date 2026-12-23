@@ -17,20 +17,21 @@ to cache the result (with the appropriate success or fail-TTL).
 static constexpr const char *kBase = "https://hexdb.io/api/v1";
 
 // ---------------------------------------------------------------------------
-bool HexDbFetcher::httpGet(const String &url, String &outPayload)
+HexDbFetcher::GetStatus HexDbFetcher::httpGet(const String &url, String &outPayload)
 {
     // One lookup can mean several requests in a row (route, then each
     // airport): check for TLS room before every one, not just the first.
     if (!tlsAffordable("hexdb lookup"))
-        return false;
+        return GetStatus::Error;
 
-    // Circuit breaker: stop all requests while in blackout window.
-    if (_blackoutUntilMs && millis() < _blackoutUntilMs)
+    // Circuit breaker: stop all requests while in blackout window (rollover-safe).
+    const unsigned long now = millis();
+    if (_blackoutUntilMs && (long)(now - _blackoutUntilMs) < 0)
     {
         Log.printf("HexDbFetcher: circuit open, skipping %s (%.0f s remaining)\n",
                    url.c_str(),
-                   (_blackoutUntilMs - millis()) / 1000.0f);
-        return false;
+                   (_blackoutUntilMs - now) / 1000.0f);
+        return GetStatus::Error;
     }
     _blackoutUntilMs = 0;
 
@@ -53,7 +54,6 @@ bool HexDbFetcher::httpGet(const String &url, String &outPayload)
     if (code == -1)
     {
         http.end();
-        _client.stop();   // close the TLS session now: kept alive it holds ~40 KB of heap
         _client.stop();
         _configured = false;
 
@@ -65,6 +65,14 @@ bool HexDbFetcher::httpGet(const String &url, String &outPayload)
         { NetBusy busy; code = http.GET(); }
     }
 
+    if (code == 404)
+    {
+        http.end();
+        _client.stop();
+        _consecutiveFails = 0;   // 404 = callsign/airport not in DB, not a service outage
+        return GetStatus::NotFound;
+    }
+
     if (code != 200)
     {
         Log.printf("HexDbFetcher: HTTP %d for %s\n", code, url.c_str());
@@ -73,21 +81,22 @@ bool HexDbFetcher::httpGet(const String &url, String &outPayload)
         _consecutiveFails++;
         if (_consecutiveFails >= kFailThreshold)
         {
-            _blackoutUntilMs = millis() + kBlackoutMs;
+            const unsigned long until = millis() + kBlackoutMs;
+            _blackoutUntilMs = until ? until : 1UL;
             Log.printf("HexDbFetcher: %u consecutive failures — circuit open for %u s\n",
                        _consecutiveFails, kBlackoutMs / 1000);
             _consecutiveFails = 0;
             _client.stop();
             _configured = false;
         }
-        return false;
+        return GetStatus::Error;
     }
 
     _consecutiveFails = 0;
     outPayload = http.getString();
     http.end();
     _client.stop();   // close the TLS session now: kept alive it holds ~40 KB of heap
-    return true;
+    return GetStatus::Ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -112,10 +121,13 @@ bool HexDbFetcher::resolveIata(const String &icao, String &outIata)
     // Cache miss — query hexdb
     // Response: { "iata": "LHR", "icao": "EGLL", "airport": "Heathrow", ... }
     String payload;
-    if (!httpGet(String(kBase) + "/airport/icao/" + icao, payload))
+    const GetStatus st = httpGet(String(kBase) + "/airport/icao/" + icao, payload);
+    if (st == GetStatus::Error)
+        return false;   // transient error: don't permanently cache a miss
+    if (st == GetStatus::NotFound)
     {
         if (_iataCache.size() >= 24) _iataCache.clear();
-        _iataCache[icao] = "";   // cache the miss so we never retry this airport
+        _iataCache[icao] = "";
         return false;
     }
 
@@ -139,17 +151,19 @@ bool HexDbFetcher::fetchFlightInfo(const String &callsign,
                                    FlightInfo   &outInfo)
 {
     outInfo.ident = callsign;
-    bool ok = false;
 
     // ── 1. Aircraft static data via ICAO24 hex address ───────────────────────
     // Returns: Registration, ICAOTypeCode, Type, RegisteredOwners, OperatorFlagCode
-    if (icao24.length() > 0)
+    bool hexValid = icao24.length() > 0 && icao24.length() <= 8;
+    for (unsigned i = 0; hexValid && i < icao24.length(); ++i)
+        hexValid = isxdigit((unsigned char)icao24[i]);
+    if (hexValid)
     {
         String hex = icao24;
         hex.toUpperCase();
 
         String payload;
-        if (httpGet(String(kBase) + "/aircraft/" + hex, payload))
+        if (httpGet(String(kBase) + "/aircraft/" + hex, payload) == GetStatus::Ok)
         {
             JsonDocument doc;
             if (!deserializeJson(doc, payload))
@@ -169,29 +183,36 @@ bool HexDbFetcher::fetchFlightInfo(const String &callsign,
                 String owners = safeStr("RegisteredOwners");
                 if (owners.length())
                     outInfo.airline_display_name_full = owners;
-
-                ok = true;
             }
         }
     }
 
     // ── 2. Route (origin → destination) via callsign ─────────────────────────
     // Response: { "flight": "EZY73CA", "route": "EGKK-EHAM", "updatetime": ... }
+    // Only return true (cacheable result) when the route lookup itself got an
+    // authoritative answer (200 or 404), not on transient transport/429 errors.
+    bool routeAnswered = false;
     if (callsign.length() > 0)
     {
         String payload;
-        if (httpGet(String(kBase) + "/route/icao/" + callsign, payload))
+        const GetStatus rst = httpGet(String(kBase) + "/route/icao/" + callsign, payload);
+        if (rst == GetStatus::NotFound)
         {
-            ok = true;   // 200 → hexdb knows this callsign; cache the result
+            routeAnswered = true;
+        }
+        else if (rst == GetStatus::Ok)
+        {
+            routeAnswered = true;
             JsonDocument doc;
             if (!deserializeJson(doc, payload) && doc["route"].is<const char*>())
             {
                 String route = doc["route"].as<const char*>();
-                int sep = route.indexOf('-');
-                if (sep > 0 && sep < (int)route.length() - 1)
+                const int firstSep = route.indexOf('-');
+                const int lastSep  = route.lastIndexOf('-');
+                if (firstSep > 0 && lastSep < (int)route.length() - 1)
                 {
-                    outInfo.origin.code_icao      = route.substring(0, sep);
-                    outInfo.destination.code_icao = route.substring(sep + 1);
+                    outInfo.origin.code_icao      = route.substring(0, firstSep);
+                    outInfo.destination.code_icao = route.substring(lastSep + 1);
 
                     // ── 3 & 4. Resolve IATA codes (cached after first lookup) ──
                     resolveIata(outInfo.origin.code_icao,      outInfo.origin.code_iata);
@@ -213,5 +234,5 @@ bool HexDbFetcher::fetchFlightInfo(const String &callsign,
                outInfo.aircraft_code.c_str(),
                outInfo.operator_icao.c_str());
 
-    return ok;
+    return routeAnswered;
 }

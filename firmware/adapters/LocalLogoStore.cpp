@@ -13,6 +13,7 @@ Responsibilities:
 #include "utils/TelnetLogger.h"
 #include "utils/Storage.h"
 #include <algorithm>
+#include <dirent.h>
 
 bool LocalLogoStore::initialize()
 {
@@ -50,7 +51,8 @@ bool LocalLogoStore::accentOf(const char *icao3, Rgb &out)
     if (!_mounted || !icao3 || !icao3[0]) return false;
     char path[20];
     snprintf(path, sizeof(path), "/logos/%s.bin", icao3);
-    if (!LittleFS.exists(path)) return false;
+    Storage::Lock lk;
+    if (!Storage::exists(path)) return false;
     File f = LittleFS.open(path, "r");
     if (!f) return false;
     CardRenderer::AccentSum sum;
@@ -74,15 +76,18 @@ bool LocalLogoStore::getAirlineLogo(const String &airlineIcao,
 {
     outPixels.clear();
 
-    if (!_mounted || airlineIcao.length() == 0)
+    if (!_mounted || airlineIcao.length() < 2 || airlineIcao.length() > 4)
         return false;
 
     String icao = airlineIcao;
     icao.toUpperCase();
+    for (unsigned i = 0; i < icao.length(); ++i)
+        if (!isalnum((unsigned char)icao[i])) return false;
 
     String path = String("/logos/") + icao + ".bin";
 
-    if (!LittleFS.exists(path))
+    Storage::Lock lk;
+    if (!Storage::exists(path.c_str()))
     {
         Log.printf("LocalLogoStore: No logo for %s\n", icao.c_str());
         return false;
@@ -180,6 +185,7 @@ void noteMissing(const String &icao)
 
 void loadMissing()
 {
+    Storage::Lock lk;
     File f = LittleFS.open("/logos/missing.bin", "r");
     if (!f) return;
     Missing m[16];
@@ -195,25 +201,48 @@ void loadMissing()
 
 void saveMissingIfChanged()
 {
-    if (!s_missingDirty) return;
+    bool dirty = false;
     Missing copy[16];
     portENTER_CRITICAL(&s_mux);
-    memcpy(copy, s_missing, sizeof(copy));
-    s_missingDirty = false;
+    dirty = s_missingDirty;
+    if (dirty)
+    {
+        memcpy(copy, s_missing, sizeof(copy));
+        s_missingDirty = false;
+    }
     portEXIT_CRITICAL(&s_mux);
-    // Drop the ones that have a logo now, so they don't hold places.
+    if (!dirty) return;
+    // Drop the ones that have a logo now, both on disk and in RAM.
     char path[20];
+    bool pruned = false;
     for (Missing &m : copy)
     {
         snprintf(path, sizeof(path), "/logos/%.4s.bin", m.code);
-        if (m.code[0] && Storage::exists(path)) m = Missing{};
+        if (m.code[0] && Storage::exists(path)) { m = Missing{}; pruned = true; }
     }
-    if (!Storage::mayWrite(sizeof(copy), "the list of logos missing")) { s_missingDirty = true; return; }
+    if (pruned)
+    {
+        portENTER_CRITICAL(&s_mux);
+        for (int i = 0; i < 16; ++i)
+            if (s_missing[i].code[0] && !copy[i].code[0]) s_missing[i] = Missing{};
+        portEXIT_CRITICAL(&s_mux);
+    }
+    Storage::Lock lk;
+    if (!Storage::mayWrite(sizeof(copy), "the list of logos missing"))
+    {
+        portENTER_CRITICAL(&s_mux);
+        s_missingDirty = true;
+        portEXIT_CRITICAL(&s_mux);
+        return;
+    }
     if (!Storage::exists("/logos")) LittleFS.mkdir("/logos");
-    File f = LittleFS.open("/logos/missing.bin", "w");
+    const char *tmp = "/logos/missing.tmp";
+    File f = LittleFS.open(tmp, "w");
     if (!f) return;
-    f.write((const uint8_t *)copy, sizeof(copy));
+    const bool ok = f.write((const uint8_t *)copy, sizeof(copy)) == sizeof(copy);
     f.close();
+    if (ok) LittleFS.rename(tmp, "/logos/missing.bin");
+    else    LittleFS.remove(tmp);
 }
 
 String missingJson()
@@ -239,15 +268,18 @@ String missingJson()
 bool save(const String &code, const uint8_t *data, size_t len)
 {
     if (!validCode(code) || len != kBytes) return false;
+    Storage::Lock lk;
     const String path = String("/logos/") + code + ".bin", tmp = "/logos/upload.tmp";
     if (!Storage::exists("/logos")) LittleFS.mkdir("/logos");
     File f = LittleFS.open(tmp, "w");
     if (!f) return false;
     const bool ok = f.write(data, len) == len;
     f.close();
-    if (!ok) { LittleFS.remove(tmp); return false; }
-    LittleFS.remove(path);
-    if (!LittleFS.rename(tmp, path)) return false;
+    if (!ok || !LittleFS.rename(tmp, path)) { LittleFS.remove(tmp); return false; }
+    portENTER_CRITICAL(&s_mux);
+    for (Missing &m : s_missing)
+        if (!strncmp(m.code, code.c_str(), sizeof(m.code))) { m = Missing{}; s_missingDirty = true; }
+    portEXIT_CRITICAL(&s_mux);
     ++s_version;
     Log.printf("Logos: added %s\n", code.c_str());
     return true;
@@ -256,6 +288,7 @@ bool save(const String &code, const uint8_t *data, size_t len)
 bool remove(const String &code)
 {
     if (!validCode(code)) return false;
+    Storage::Lock lk;
     const bool ok = LittleFS.remove(String("/logos/") + code + ".bin");
     if (ok) ++s_version;
     return ok;
@@ -263,11 +296,19 @@ bool remove(const String &code)
 
 int count()
 {
-    File dir = LittleFS.open("/logos");
-    if (!dir || !dir.isDirectory()) return 0;
+    Storage::Lock lk;
+    char dirPath[32];
+    snprintf(dirPath, sizeof(dirPath), "%s/logos", Storage::kMount);
+    DIR *d = opendir(dirPath);
+    if (!d) return 0;
     int n = 0;
-    for (File f = dir.openNextFile(); f; f = dir.openNextFile())
-        if (String(f.name()).endsWith(".bin")) ++n;
+    while (struct dirent *e = readdir(d))
+    {
+        const size_t l = strlen(e->d_name);
+        if (l > 4 && strcmp(e->d_name + l - 4, ".bin") == 0 && strcmp(e->d_name, "missing.bin") != 0)
+            ++n;
+    }
+    closedir(d);
     return n;
 }
 

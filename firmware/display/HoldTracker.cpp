@@ -6,27 +6,38 @@
 namespace
 {
     constexpr unsigned long kForgetMs     = 150000;   // not seen for this long: gone
-    constexpr unsigned long kStackForgetMs = 200000;  // a stack is sampled every 3 minutes
     constexpr unsigned long kStackMinMs   = 150000;   // near a fix on two samples this far apart
-    constexpr float         kStackKm      = 9.0f;
+    constexpr float         kStackKm      = 11.0f;    // racetrack outbound leg extends ~9-10 km
     constexpr float         kTurnHold     = 300.0f;   // degrees of sustained turning
     constexpr float         kTurnRelease  = 120.0f;
     constexpr float         kTurnFadeS    = 240.0f;   // turning fades with this time constant
 
+    // Each named stack is sampled once every 45 s * holdCount (e.g. 180 s for 4,
+    // 270 s for 6). Allow one missed sample plus backoff margin before forgetting.
+    unsigned long stackForgetMs()
+    {
+        const unsigned long cycle = max(1UL, (unsigned long)g_airport.holdCount) * 45000UL;
+        return max(240000UL, cycle * 2UL + 30000UL);
+    }
+
     uint32_t idOf(const StateVector &s) { return (uint32_t)strtoul(s.icao24.c_str(), nullptr, 16) | 1; }
 
-    float feet(const StateVector &s) { return isnan(s.baro_altitude) ? NAN : s.baro_altitude * 3.28084f; }
+    float aglFeet(const StateVector &s)
+    {
+        return isnan(s.baro_altitude) ? NAN : s.baro_altitude * 3.28084f - (float)g_airport.elevFt;
+    }
 }
 
 HoldTracker::Entry *HoldTracker::find(uint32_t id, unsigned long now)
 {
+    const unsigned long sfMs = stackForgetMs();
     Entry *freeSlot = nullptr, *oldest = &_e[0];
     for (Entry &e : _e)
     {
         if (e.id == id) return &e;
-        const bool gone = !e.id || (now - e.seenMs > kForgetMs && (!e.stackLastMs || now - e.stackLastMs > kStackForgetMs));
+        const bool gone = !e.id || (now - e.seenMs > kForgetMs && (!e.stackLastMs || now - e.stackLastMs > sfMs));
         if (gone) { if (!freeSlot) freeSlot = &e; }
-        else if (e.seenMs < oldest->seenMs) oldest = &e;
+        else if (now - e.seenMs > now - oldest->seenMs) oldest = &e;
     }
     Entry *e = freeSlot ? freeSlot : oldest;
     *e = Entry();
@@ -38,7 +49,7 @@ void HoldTracker::noteStates(const std::vector<StateVector> &states, unsigned lo
 {
     for (const StateVector &s : states)
     {
-        const float ft = feet(s);
+        const float ft = aglFeet(s);
         if (s.on_ground || isnan(ft) || ft < 2500 || isnan(s.heading)) continue;
         Entry &e = *find(idOf(s), now);
         const float dt = e.headingMs ? (now - e.headingMs) / 1000.0f : 0;
@@ -49,13 +60,14 @@ void HoldTracker::noteStates(const std::vector<StateVector> &states, unsigned lo
         }
         else if (dt >= 40)
             e.turn = 0;   // gap: can't tell how it turned
+        const unsigned long nowNz = now ? now : ~0UL;
         e.heading = s.heading;
-        e.headingMs = now;
-        e.seenMs = now;
+        e.headingMs = nowNz;
+        e.seenMs = nowNz;
         if (!e.turning && fabsf(e.turn) >= kTurnHold)
         {
             e.turning = true;
-            if (!e.holdSinceMs) e.holdSinceMs = now - 240000;   // a full turn takes about four minutes
+            if (!e.holdSinceMs) e.holdSinceMs = (now - 240000UL) ? (now - 240000UL) : 1UL;
         }
         else if (e.turning && fabsf(e.turn) < kTurnRelease)
         {
@@ -74,27 +86,29 @@ void HoldTracker::noteStack(int stack, const std::vector<StateVector> &states, u
 {
     if (stack < 0 || stack >= g_airport.holdCount) return;
     const HoldFix &fix = g_airport.holds[stack];
+    const unsigned long sfMs = stackForgetMs();
+    const unsigned long nowNz = now ? now : ~0UL;
     for (const StateVector &s : states)
     {
-        const float ft = feet(s);
+        const float ft = aglFeet(s);
         if (s.on_ground || isnan(ft) || ft < 5000 || ft > 20000) continue;
         if (haversineKm(fix.lat, fix.lon, s.lat, s.lon) > kStackKm) continue;
         Entry &e = *find(idOf(s), now);
-        if (e.stack != stack || now - e.stackLastMs > kStackForgetMs)
+        if (e.stack != stack || !e.stackLastMs || now - e.stackLastMs > sfMs)
         {
             e.stack = stack;
             e.stackSamples = 0;
-            e.stackFirstMs = now;
+            e.stackFirstMs = nowNz;
         }
         if (e.stackSamples < 255) ++e.stackSamples;
-        e.stackLastMs = now;
-        e.seenMs = max(e.seenMs, now);
+        e.stackLastMs = nowNz;
+        e.seenMs = nowNz;
         if (e.stackSamples >= 2 && now - e.stackFirstMs >= kStackMinMs && !e.holdSinceMs)
             e.holdSinceMs = e.stackFirstMs;
     }
-    // Aircraft of this stack missing from the sample have left it.
+    // Expire stack entries that have missed more than one stack cycle.
     for (Entry &e : _e)
-        if (e.id && e.stack == stack && e.stackLastMs && e.stackLastMs != now)
+        if (e.id && e.stack == stack && e.stackLastMs && now - e.stackLastMs > sfMs)
         {
             e.stackSamples = 0;
             e.stackLastMs = 0;
@@ -104,7 +118,7 @@ void HoldTracker::noteStack(int stack, const std::vector<StateVector> &states, u
 
 bool HoldTracker::holding(const Entry &e, unsigned long now) const
 {
-    const bool atStack = e.id && e.stackLastMs && now - e.stackLastMs <= kStackForgetMs &&
+    const bool atStack = e.id && e.stackLastMs && now - e.stackLastMs <= stackForgetMs() &&
                          e.stackSamples >= 2 && now - e.stackFirstMs >= kStackMinMs;
     if (atStack) return true;
     if (!e.id || now - e.seenMs > kForgetMs) return false;

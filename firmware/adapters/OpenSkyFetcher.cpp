@@ -9,6 +9,8 @@ Inputs: centerLat, centerLon, radiusKm, min/max bearing; APIConfiguration creds/
 Outputs: Populates outStateVectors with filtered results (distance_km, bearing_deg set).
 */
 #include "adapters/OpenSkyFetcher.h"
+#include "config/Airport.h"
+#include "utils/Weather.h"
 #include "config/RuntimeConfig.h"
 #include "config/TimingConfiguration.h"
 #include "utils/TelnetLogger.h"
@@ -64,7 +66,7 @@ bool OpenSkyFetcher::ensureAccessToken(bool forceRefresh)
 
     unsigned long nowMs = millis();
     const unsigned long safetySkewMs = 60UL * 1000UL; // refresh 60s early
-    if (!forceRefresh && m_accessToken.length() > 0 && nowMs + safetySkewMs < m_tokenExpiryMs)
+    if (!forceRefresh && m_accessToken.length() > 0 && (long)(m_tokenExpiryMs - nowMs) > (long)safetySkewMs)
     {
         Log.printf("OpenSkyFetcher: Using cached token. ms until refresh window: %ld\n",
                    (long)(m_tokenExpiryMs - safetySkewMs - nowMs));
@@ -142,7 +144,7 @@ bool OpenSkyFetcher::requestAccessToken(String &outToken, unsigned long &outExpi
         return false;
     }
 
-    String tokenStr = doc["access_token"].as<String>();
+    String tokenStr = doc["access_token"].is<const char *>() ? String(doc["access_token"].as<const char *>()) : String();
     int expiresIn = doc["expires_in"] | 1800; // seconds; default 30min
     if (tokenStr.length() == 0)
     {
@@ -210,6 +212,7 @@ bool OpenSkyFetcher::fetchStateVectors(double centerLat,
                 HTTPClient retry;
                 retry.begin(url);
                 retry.useHTTP10(true);
+                retry.setTimeout(TimingConfiguration::OPENSKY_TIMEOUT_MS);
                 retry.addHeader("Authorization", String("Bearer ") + m_accessToken);
                 retry.collectHeaders(trackedHeaders, 1);
                 { NetBusy busy; code = retry.GET(); }
@@ -285,9 +288,10 @@ bool OpenSkyFetcher::parseStates(HTTPClient &http, double centerLat, double cent
         s.lon = a[5].isNull() ? NAN : a[5].as<double>();
         s.lat = a[6].isNull() ? NAN : a[6].as<double>();
         if (isnan(s.lat) || isnan(s.lon)) continue;
-        s.baro_altitude = a[7].isNull() ? NAN : a[7].as<double>();
+        s.baro_altitude = a[7].isNull() ? NAN : Weather::qnhAltitudeM(a[7].as<double>());
+        s.qnh_applied = true;
         if (g_config.min_altitude_ft >= 0 &&
-            (isnan(s.baro_altitude) || s.baro_altitude < g_config.min_altitude_ft / 3.28084f))
+            (isnan(s.baro_altitude) || s.baro_altitude * 3.28084 - g_airport.elevFt < (double)g_config.min_altitude_ft))
         {
             ++belowMinAlt;
             continue;
@@ -362,10 +366,24 @@ bool OpenSkyFetcher::fetchFlightRoute(const String &icao24,
 
     int code;
     { NetBusy busy; code = http.GET(); }
+    if (code == 401 && m_accessToken.length() > 0)
+    {
+        http.end();
+        client.stop();
+        if (ensureAccessToken(true))
+        {
+            http.begin(client, url);
+            http.setTimeout(TimingConfiguration::OPENSKY_TIMEOUT_MS);
+            http.addHeader("Authorization", String("Bearer ") + m_accessToken);
+            http.collectHeaders(trackedHeaders, 1);
+            { NetBusy busy; code = http.GET(); }
+        }
+    }
     if (code != 200)
     {
         Log.printf("OpenSkyFetcher: flights endpoint HTTP %d for %s\n", code, hex.c_str());
         http.end();
+        client.stop();
         return false;
     }
 
@@ -374,6 +392,7 @@ bool OpenSkyFetcher::fetchFlightRoute(const String &icao24,
     if (rl.length() > 0)
         Log.printf("OpenSkyFetcher: X-Rate-Limit-Remaining: %s\n", rl.c_str());
     http.end();
+    client.stop();   // release TLS buffers before deserializing JSON
 
     // Response is a top-level JSON array of flight records.
     // Pick the entry with the highest firstSeen (most recent leg).

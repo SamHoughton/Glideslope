@@ -6,6 +6,8 @@ all-time minimum free heap has dropped since the last checkpoint, the step
 just finished is logged as the culprit.
 */
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
 #include "utils/TelnetLogger.h"
 #include "utils/TlsArena.h"
 
@@ -17,6 +19,8 @@ just finished is logged as the culprit.
 // True while the main loop is fetching (positions, routes, weather): the web
 // server takes no new requests then, so a TLS handshake never competes with
 // a web reply for heap. Set for a scope with NetBusy.
+inline portMUX_TYPE  g_netMux = portMUX_INITIALIZER_UNLOCKED;
+inline volatile int  g_netBusyDepth = 0;
 inline volatile bool g_netBusy = false;
 // A firmware upload is streaming in (web task): the main loop skips its
 // fetches and closes the feed's TLS session, so the upload has the memory
@@ -28,14 +32,39 @@ inline volatile bool g_feedPaused = false;   // set by the main loop once it has
 // two together ran the heap dry with a phone on the live preview (8.1).
 inline volatile bool g_webBusy = false;
 
+inline bool webTryEnterBusy()
+{
+    portENTER_CRITICAL(&g_netMux);
+    if (g_netBusy) { portEXIT_CRITICAL(&g_netMux); return false; }
+    g_webBusy = true;
+    portEXIT_CRITICAL(&g_netMux);
+    return true;
+}
+
+inline void webLeaveBusy()
+{
+    portENTER_CRITICAL(&g_netMux);
+    g_webBusy = false;
+    portEXIT_CRITICAL(&g_netMux);
+}
+
 struct NetBusy
 {
     NetBusy()
     {
+        portENTER_CRITICAL(&g_netMux);
+        ++g_netBusyDepth;
         g_netBusy = true;   // no new web requests from here ...
-        for (int i = 0; i < 100 && g_webBusy; ++i) delay(20);   // ... and the one in hand finishes (2 s at most)
+        portEXIT_CRITICAL(&g_netMux);
+        for (int i = 0; i < 200 && g_webBusy; ++i) delay(20);   // ... and the one in hand finishes (4 s at most)
     }
-    ~NetBusy() { g_netBusy = false; }
+    ~NetBusy()
+    {
+        portENTER_CRITICAL(&g_netMux);
+        if (g_netBusyDepth > 0) --g_netBusyDepth;
+        g_netBusy = g_netBusyDepth > 0;
+        portEXIT_CRITICAL(&g_netMux);
+    }
 };
 
 // The one long-lived TLS session (adsb.lol's, kept open between fetches)
@@ -66,7 +95,7 @@ inline bool tlsAffordable(const char *what)
         g_tlsReleaser();
         if (room()) { if (feed) g_feedDeferredSinceMs = 0; return true; }
     }
-    if (feed && !g_feedDeferredSinceMs) g_feedDeferredSinceMs = millis() | 1;
+    if (feed && !g_feedDeferredSinceMs) { const unsigned long t = millis(); g_feedDeferredSinceMs = t ? t : ~0UL; }
     static unsigned long lastLog = 0;
     if (millis() - lastLog > 60000)
     {

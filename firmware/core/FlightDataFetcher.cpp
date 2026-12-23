@@ -69,23 +69,27 @@ namespace
     // altogether. On final here: the destination is here (the other leg is
     // turned round; any other route, the origin is unknown). Climbing out
     // from here: the origin is here, likewise.
-    void routeFromPhase(const StateVector &s, FlightInfo &info, float priority)
+    // Returns true when routeFromPhase overrode a non-home route synthetically
+    // (so RouteBook does not persist a misclassified nearby-airport flight).
+    bool routeFromPhase(const StateVector &s, FlightInfo &info, float priority)
     {
         const String home = g_airport.icao;
         String &o = info.origin.code_icao, &d = info.destination.code_icao;
-        const bool arriving = priority < 1000.0f;
+        // Require close final (< 12 km) before overriding an existing route so
+        // traffic descending into a nearby parallel airport (e.g. EGLC vs EGLL) is spared.
+        const bool arriving = priority < 12.0f;
         const bool departing = !arriving && stateDeparting(s);
-        if (!arriving && !departing) return;
+        if (!arriving && !departing) return false;
         AirportInfo &here  = arriving ? info.destination : info.origin;
         AirportInfo &there = arriving ? info.origin : info.destination;
-        if (here.code_icao == home || (!o.length() && !d.length())) return;   // right, or nothing to correct
+        if (here.code_icao == home || (!o.length() && !d.length())) return false;   // right, or nothing to correct
         Log.printf("FlightDataFetcher: %s %s>%s, but %s here: ", s.callsign.c_str(), o.c_str(), d.c_str(),
                    arriving ? "landing" : "departing");
         if (there.code_icao == home)
         {
             std::swap(info.origin, info.destination);     // the other leg: turned round
             Log.printf("turned round\n");
-            return;
+            return false;
         }
         // Another leg, or a diversion here: the far end is kept as given
         // (a diversion's is right), and this end is here.
@@ -93,6 +97,7 @@ namespace
         here.code_icao = home;
         here.code_iata = g_airport.iata;
         Log.printf("%s is here\n", arriving ? "destination" : "origin");
+        return true;
     }
 
     float statePriority(const StateVector &s)
@@ -157,8 +162,15 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
     const RuntimeConfig cfg = configSnapshot();   // centre and radius from the same settings
     bool ok = _stateFetcher->fetchStateVectors(cfg.center_lat, cfg.center_lon, cfg.radius_km, outStates);
     // Real heights near the airport (8.3): corrected to the airport's
-    // pressure, before anything uses them (utils/Weather.h).
-    for (StateVector &s : outStates) s.baro_altitude = Weather::qnhAltitudeM(s.baro_altitude);
+    // pressure once per fresh fix (never re-applied on carry-forward).
+    for (StateVector &s : outStates)
+    {
+        if (!s.qnh_applied)
+        {
+            s.baro_altitude = Weather::qnhAltitudeM(s.baro_altitude);
+            s.qnh_applied = true;
+        }
+    }
     _lastFetchOk = ok;
     heapCheckpoint("position fetch");
     if (!ok)
@@ -166,13 +178,13 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
     if (!ok)
         return 0;
 
-    // Evict stale cache entries so RAM doesn't accumulate across long uptimes
+    // Evict stale cache entries so RAM doesn't accumulate across long uptimes (rollover-safe).
     const unsigned long nowMs = millis();
     for (CachedFlightEntry &e : _flightCache)
-        if (e.key.length() && nowMs >= e.expiryMs) e.key = "";   // free the slot, keep its buffers
+        if (e.key.length() && (long)(nowMs - e.expiryMs) >= 0) e.key = "";   // free the slot, keep its buffers
 
     const unsigned long cacheTtlMs =
-        (unsigned long)g_config.aeroapi_cache_ttl_seconds * 1000UL;
+        (unsigned long)cfg.aeroapi_cache_ttl_seconds * 1000UL;
 
 
     // Aircraft on final approach first (closest to touchdown first), then the
@@ -183,18 +195,23 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
             return statePriority(a) < statePriority(b);
         });
 
-    // Returns true for ICAO commercial flight numbers: 2-3 letter airline code
-    // (e.g. BAW, EZY, AA) immediately followed by a digit at position 2 or 3.
-    // Filters out registrations (GBIZG, N1234X) and all-alpha squawks that
-    // hexdb will never have route data for.
+    // Returns true for ICAO commercial flight numbers: 2-3 letters followed by
+    // 1+ alphanumeric chars (no spaces, quotes, or URL-breaking chars).
     auto isCommercialCallsign = [](const String &cs) -> bool {
-        if (cs.length() < 3) return false;
-        for (int i = 0; i < (int)cs.length(); ++i) {
-            if (isdigit((unsigned char)cs[i]))
-                return i >= 2 && i <= 3;
-            if (i >= 3) break;
+        const int n = (int)cs.length();
+        if (n < 3 || n > 10) return false;
+        int firstDigit = -1;
+        for (int i = 0; i < n; ++i)
+        {
+            const unsigned char ch = (unsigned char)cs[i];
+            if (!isalnum(ch)) return false;
+            if (firstDigit < 0)
+            {
+                if (isdigit(ch)) firstDigit = i;
+                else if (!isalpha(ch)) return false;
+            }
         }
-        return false;
+        return firstDigit >= 2 && firstDigit <= 3;
     };
 
     FlightWallFetcher fw;
@@ -212,10 +229,11 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
             continue;
         }
 
+        const float prio = statePriority(s);
         FlightInfo info;
 
         CachedFlightEntry *hit = cacheFind(s.callsign);
-        if (hit && nowMs < hit->expiryMs)
+        if (hit && (long)(nowMs - hit->expiryMs) < 0)
         {
             // Cache hit — reuse static enrichment data (logos are NOT cached,
             // see below — they are reloaded from LittleFS on every cycle)
@@ -229,12 +247,12 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
                        stateIdx, totalStates, s.callsign.c_str());
             bool fetchOk = _flightFetcher->fetchFlightInfo(s.callsign, s.icao24, info);
             heapCheckpoint("route lookup");
-            routeFromPhase(s, info, statePriority(s));
+            const bool syntheticOverride = routeFromPhase(s, info, prio);
             // Where it came from but not where it is going (OpenSky's
             // SAS36P CPH>?), and on final here: it is coming here. A whole
             // route, so it is cached and learned like one (9.0.1: it was
             // looked up again, a secure connection each time, every 30 s).
-            if (info.origin.code_icao.length() && !info.destination.code_icao.length() && statePriority(s) < 1000.0f)
+            if (info.origin.code_icao.length() && !info.destination.code_icao.length() && prio < 1000.0f)
             {
                 info.destination.code_icao = g_airport.icao;
                 info.destination.code_iata = g_airport.iata;
@@ -243,9 +261,10 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
             // fills in when the online sources come up empty.
             {
                 char o[5], d[5];
-                if (info.origin.code_icao.length() && info.destination.code_icao.length())
+                if (!syntheticOverride && info.origin.code_icao.length() && info.destination.code_icao.length())
                     RouteBook::remember(s.callsign.c_str(), info.origin.code_icao.c_str(), info.destination.code_icao.c_str());
-                else if (RouteBook::find(s.callsign.c_str(), o, d))
+                else if ((!info.origin.code_icao.length() || !info.destination.code_icao.length()) &&
+                         RouteBook::find(s.callsign.c_str(), o, d))
                 {
                     char iata[4];
                     info.origin.code_icao = o;
@@ -259,10 +278,14 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
 
             if (info.ident.length() == 0)
                 info.ident = s.callsign;
+            if (info.registration.length() == 0 && s.registration.length() > 0)
+                info.registration = s.registration;
+            if (info.aircraft_code.length() == 0 && s.aircraft_type.length() > 0)
+                info.aircraft_code = s.aircraft_type;
 
             // Resolve human-readable aircraft type name (e.g. "A320neo") from CDN.
             // Airline name and airport IATA codes come from hexdb directly.
-            if (info.aircraft_code.length())
+            if (info.aircraft_code.length() && info.aircraft_display_name_short.length() == 0)
             {
                 String aircraftShort, aircraftFull;
                 const bool named = fw.getAircraftName(info.aircraft_code, aircraftShort, aircraftFull);
@@ -282,12 +305,12 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
                                       info.destination.code_icao.length() > 0;
                 unsigned long ttlMs = hasRoute
                     ? cacheTtlMs
-                    : (unsigned long)g_config.aeroapi_fail_cache_ttl_seconds * 1000UL;
+                    : (unsigned long)cfg.aeroapi_fail_cache_ttl_seconds * 1000UL;
                 // The next to land without a route: look again in 30 s, not
                 // minutes (it will have landed by then).
                 // Once: a flight no source knows would otherwise be looked
                 // up again (a secure connection each time) every 30 s.
-                if (!hasRoute && statePriority(s) < 1000.0f && ttlMs > 30000UL)
+                if (!hasRoute && prio < 1000.0f && ttlMs > 30000UL)
                 {
                     static char quick[6][9] = {};
                     static uint8_t qNext = 0;
@@ -312,7 +335,7 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
                 {
                     slot = &_flightCache[0];
                     for (CachedFlightEntry &e : _flightCache)
-                        if (e.expiryMs < slot->expiryMs) slot = &e;
+                        if ((long)(e.expiryMs - slot->expiryMs) < 0) slot = &e;
                 }
                 slot->key      = s.callsign;
                 slot->info     = info;       // airline_logo_rgb565 is empty here — good
@@ -350,26 +373,26 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
         if (info.ident_iata.length() == 0)
             info.ident_iata = flightNumberFromCallsign(s.callsign);
 
-        // Always apply live telemetry from the current StateVector
-        if (!isnan(s.baro_altitude)) info.baro_altitude  = s.baro_altitude * 3.28084;
-        if (!isnan(s.velocity))      info.velocity       = s.velocity      * 1.94384;
-        if (!isnan(s.heading))       info.heading        = s.heading;
-        if (!isnan(s.vertical_rate)) info.vertical_rate  = s.vertical_rate * 196.85;
-        info.distance_km = s.distance_km;
-        info.bearing_deg = s.bearing_deg;
-        info.lat         = s.lat;
-        info.lon         = s.lon;
+        // Always apply live telemetry from the current StateVector (even NAN,
+        // so stale cached AeroAPI telemetry cannot leak through).
+        info.baro_altitude = isnan(s.baro_altitude) ? NAN : s.baro_altitude * 3.28084;
+        info.velocity      = isnan(s.velocity)      ? NAN : s.velocity      * 1.94384;
+        info.heading       = s.heading;
+        info.vertical_rate = isnan(s.vertical_rate) ? NAN : s.vertical_rate * 196.85;
+        info.distance_km   = s.distance_km;
+        info.bearing_deg   = s.bearing_deg;
+        info.lat           = s.lat;
+        info.lon           = s.lon;
 
         // Apply local ADS-B enrichment as fallback — only fills gaps left by
         // AeroAPI (or when AeroAPI is not configured / unreachable).
-        // AeroAPI values always take priority since they are more authoritative.
         if (info.registration.length() == 0 && s.registration.length() > 0)
             info.registration = s.registration;
         // On final here, it is landing here, route or no route (8.3: a
         // Virgin tour flight, VIR156T, that no route database knew was
         // dropped and a later BA got the card). Where it came from stays
         // unknown; the card shows the airline instead of the route.
-        if (info.destination.code_icao.length() == 0 && statePriority(s) < 1000.0f)
+        if (info.destination.code_icao.length() == 0 && prio < 1000.0f)
         {
             info.destination.code_icao = g_airport.icao;
             info.destination.code_iata = g_airport.iata;
@@ -381,7 +404,7 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
 
         // Early exit when showing only the nearest flight — stop as soon as we
         // have one routed result so distant aircraft don't consume hexdb calls.
-        if (g_config.display_nearest_only)
+        if (cfg.display_nearest_only)
         {
             const bool hasRoute = info.destination.code_icao.length() > 0 &&
                                   (info.origin.code_icao.length() > 0 || info.destination.code_icao == g_airport.icao);
@@ -423,7 +446,7 @@ size_t FlightDataFetcher::fetchFlights(std::vector<StateVector> &outStates,
         });
 
     // Trim to nearest if configured
-    if (g_config.display_nearest_only && !outFlights.empty())
+    if (cfg.display_nearest_only && !outFlights.empty())
         outFlights.resize(1);
 
     return outFlights.size();

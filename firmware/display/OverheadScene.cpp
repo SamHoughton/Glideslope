@@ -71,16 +71,18 @@ void OverheadScene::render(FrameCanvas &c, const Info &info, uint32_t tMs, const
     if (!isnan(info.altFt))
     {
         char a[16], digits[12];
-        snprintf(digits, sizeof(digits), "%d", (int)lroundf(info.altFt / 50.0f) * 50);
-        // Thousands separator.
-        const int n = strlen(digits);
-        int o = 0;
-        for (int i = 0; i < n; ++i)
+        const int rounded = (int)lroundf(fmaxf(-9950.0f, fminf(999950.0f, info.altFt)) / 50.0f) * 50;
+        snprintf(digits, sizeof(digits), "%d", abs(rounded));
+        // Thousands separator (bounds-checked; preserves leading '-' without "-,100").
+        const int n = (int)strlen(digits);
+        size_t o = 0;
+        if (rounded < 0 && o + 4 < sizeof(a)) a[o++] = '-';
+        for (int i = 0; i < n && o + 4 < sizeof(a); ++i)
         {
-            if (i && (n - i) % 3 == 0) a[o++] = ',';
+            if (i && (n - i) % 3 == 0 && o + 5 < sizeof(a)) a[o++] = ',';
             a[o++] = digits[i];
         }
-        strcpy(a + o, " ft");
+        strlcpy(a + o, " ft", sizeof(a) - o);
         shadowText(c, FrameCanvas::W - 2 - FrameCanvas::width(Fonts::Label, a), 2, a, Rgb{235, 240, 245});
     }
 

@@ -61,7 +61,10 @@ def cxx(args, lang="c++", flags=FLAGS):
 
 def render(out):
     exe = OUT / ("render" + EXE)
-    srcs = [str(FW / s) for s in LOGIC + DRAW if (FW / s).exists()]
+    missing = [s for s in LOGIC + DRAW if not (FW / s).exists()]
+    if missing:
+        sys.exit("missing firmware source(s): " + ", ".join(missing))
+    srcs = [str(FW / s) for s in LOGIC + DRAW]
     cxx(["-include", str(TOOLS / "host_time.h"), str(TOOLS / "host_render.cpp"), *srcs, "-o", str(exe)])
     out.mkdir(parents=True, exist_ok=True)
     r = subprocess.run([str(exe), str(out)], cwd=FW, capture_output=True, text=True)
@@ -108,7 +111,9 @@ def golden(update):
             failed.append(f"{p.stem}: size {a.size} vs {b.size}")
             continue
         d = ImageChops.difference(a, b)
-        mask = d.convert("L").point(lambda v: 255 if v > PIXEL_TOLERANCE else 0)
+        r_ch, g_ch, b_ch = d.split()
+        max_ch = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
+        mask = max_ch.point(lambda v: 255 if v > PIXEL_TOLERANCE else 0)
         n = mask.histogram()[255]   # pixels over the tolerance
         status = "ok" if n <= MAX_DIFFERENT else "CHANGED"
         print(f"  {status:8} {p.stem} ({n} pixels differ)")

@@ -27,12 +27,15 @@ public:
     enum Result : uint8_t { Signed, Unsigned, Bad };
     static constexpr size_t kTrailer = 72;
 
+    ~FirmwareSig() { abort(); }
     void begin(size_t total);
     void update(const uint8_t *data, size_t n);
     Result finish();
+    void abort();
 
 private:
     mbedtls_sha256_context _sha;
+    bool    _active = false;
     size_t  _total = 0, _seen = 0;
     uint8_t _trailer[kTrailer];
 };

@@ -95,8 +95,10 @@ struct FileStore : Store
     bool open()
     {
         if (ready && f) return true;
-        if (!Storage::exists(kPath))
+        const long sz = Storage::size(kPath);
+        if (sz != (long)(kSlots * sizeof(Slot)))
         {
+            if (sz >= 0) LittleFS.remove(kPath);   // truncated on an earlier power cut: recreate
             // 16 KB of empty slots, written a block at a time.
             if (!Storage::mayWrite(kSlots * sizeof(Slot), "the seen log")) return false;
             File n = LittleFS.open(kPath, "w");
@@ -108,6 +110,7 @@ struct FileStore : Store
         }
         f = LittleFS.open(kPath, "r+");
         ready = (bool)f && f.size() == kSlots * sizeof(Slot);
+        if (!ready && f) f.close();
         return ready;
     }
     bool read(uint32_t i, Slot &s) override

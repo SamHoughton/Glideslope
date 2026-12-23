@@ -6,21 +6,28 @@ constexpr double kPi = 3.14159265358979323846;
 inline double degreesToRadians(double deg) { return deg * kPi / 180.0; }
 inline double radiansToDegrees(double rad) { return rad * 180.0 / kPi; }
 
+inline double wrapDeltaLon(double dlon)
+{
+    dlon = fmod(dlon + 540.0, 360.0) - 180.0;
+    return dlon;
+}
+
 inline double haversineKm(double lat1, double lon1, double lat2, double lon2)
 {
     const double R = 6371.0; // Earth radius in km
     const double dlat = degreesToRadians(lat2 - lat1);
-    const double dlon = degreesToRadians(lon2 - lon1);
+    const double dlon = degreesToRadians(wrapDeltaLon(lon2 - lon1));
     const double a = sin(dlat / 2) * sin(dlat / 2) +
                      cos(degreesToRadians(lat1)) * cos(degreesToRadians(lat2)) *
                          sin(dlon / 2) * sin(dlon / 2);
-    const double c = 2 * asin(sqrt(a));
+    const double clamped = a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a);
+    const double c = 2.0 * atan2(sqrt(clamped), sqrt(1.0 - clamped));
     return R * c;
 }
 
 inline double computeBearingDeg(double lat1, double lon1, double lat2, double lon2)
 {
-    const double dlon = degreesToRadians(lon2 - lon1);
+    const double dlon = degreesToRadians(wrapDeltaLon(lon2 - lon1));
     const double lat1r = degreesToRadians(lat1);
     const double lat2r = degreesToRadians(lat2);
     const double x = sin(dlon) * cos(lat2r);
@@ -35,9 +42,10 @@ inline void centeredBoundingBox(double lat, double lon, double radiusKm,
                                 double &lonMin, double &lonMax)
 {
     const double latDelta = radiusKm / 111.0;
-    const double lonDelta = radiusKm / (111.0 * cos(degreesToRadians(lat)));
-    latMin = lat - latDelta;
-    latMax = lat + latDelta;
-    lonMin = lon - lonDelta;
-    lonMax = lon + lonDelta;
+    const double cosLat = fabs(cos(degreesToRadians(lat)));
+    const double lonDelta = radiusKm / (111.0 * (cosLat > 1e-4 ? cosLat : 1e-4));
+    latMin = lat - latDelta < -90.0 ? -90.0 : lat - latDelta;
+    latMax = lat + latDelta >  90.0 ?  90.0 : lat + latDelta;
+    lonMin = lon - lonDelta < -180.0 ? -180.0 : lon - lonDelta;
+    lonMax = lon + lonDelta >  180.0 ?  180.0 : lon + lonDelta;
 }

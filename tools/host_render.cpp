@@ -183,11 +183,14 @@ int main(int argc, char **argv)
         FrameBmp bmp(c);
         const std::string path = g_out + "/alert_picture.bmp";
         FILE *f = fopen(path.c_str(), "wb");
-        char buf[700];
-        size_t n, total = 0;
-        while ((n = bmp.readBytes(buf, sizeof(buf))) > 0) { fwrite(buf, 1, n, f); total += n; }
-        fclose(f);
-        printf("%s (%u bytes, expected %u)\n", path.c_str(), (unsigned)total, (unsigned)bmp.size());
+        if (f)
+        {
+            char buf[700];
+            size_t n, total = 0;
+            while ((n = bmp.readBytes(buf, sizeof(buf))) > 0) { fwrite(buf, 1, n, f); total += n; }
+            fclose(f);
+            printf("%s (%u bytes, expected %u)\n", path.c_str(), (unsigned)total, (unsigned)bmp.size());
+        }
     }
 #endif
     // For the README: the fictional GS101 in Glideslope's amber.
@@ -216,32 +219,35 @@ int main(int argc, char **argv)
         for (std::string l; std::getline(in, l);) lines.push_back(l);
         static TrafficTracker traffic;
         unsigned long ms = 1000;
-        const size_t last = 108 < lines.size() ? 108 : lines.size() - 1;
-        for (size_t i = last >= 20 ? last - 20 : 0; i <= last; ++i, ms += 10000)
+        if (!lines.empty())
         {
-            StringStream ss(lines[i].c_str());
-            std::vector<StateVector> states;
-            ReadsbParser::parseStream(ss, "ac", 51.47, -0.4543, 30, states);
-            std::vector<TrafficPoint> pts;
-            for (const StateVector &sv : states)
+            const size_t last = 108 < lines.size() ? 108 : lines.size() - 1;
+            for (size_t i = last >= 20 ? last - 20 : 0; i <= last; ++i, ms += 10000)
             {
-                TrafficPoint tp;
-                tp.id = (uint32_t)strtoul(sv.icao24.c_str(), nullptr, 16);
-                tp.lat = sv.lat; tp.lon = sv.lon; tp.heading = sv.heading;
-                tp.gsKt = sv.velocity * 1.94384;
-                tp.altFt = sv.baro_altitude * 3.28084;
-                String cs = sv.callsign; cs.trim();
-                char icao[4] = {0};
-                strncpy(icao, cs.c_str(), 3);
-                const char *iata = cs.length() > 3 ? airlineIata(icao) : nullptr;
-                const std::string label = iata ? std::string(iata) + (cs.c_str() + 3) : std::string(cs.c_str());
-                strncpy(tp.label, label.c_str(), sizeof(tp.label) - 1);
-                strncpy(tp.type, sv.aircraft_type.c_str(), sizeof(tp.type) - 1);
-                tp.size = AircraftSprites::sizeClass(tp.type);
-                tp.colour = AircraftSprites::airlineColour(icao);
-                pts.push_back(tp);
+                StringStream ss(lines[i].c_str());
+                std::vector<StateVector> states;
+                ReadsbParser::parseStream(ss, "ac", 51.47, -0.4543, 30, states);
+                std::vector<TrafficPoint> pts;
+                for (const StateVector &sv : states)
+                {
+                    TrafficPoint tp;
+                    tp.id = (uint32_t)strtoul(sv.icao24.c_str(), nullptr, 16);
+                    tp.lat = sv.lat; tp.lon = sv.lon; tp.heading = sv.heading;
+                    tp.gsKt = sv.velocity * 1.94384;
+                    tp.altFt = sv.baro_altitude * 3.28084;
+                    String cs = sv.callsign; cs.trim();
+                    char icao[4] = {0};
+                    strncpy(icao, cs.c_str(), 3);
+                    const char *iata = cs.length() > 3 ? airlineIata(icao) : nullptr;
+                    const std::string label = iata ? std::string(iata) + (cs.c_str() + 3) : std::string(cs.c_str());
+                    strncpy(tp.label, label.c_str(), sizeof(tp.label) - 1);
+                    strncpy(tp.type, sv.aircraft_type.c_str(), sizeof(tp.type) - 1);
+                    tp.size = AircraftSprites::sizeClass(tp.type);
+                    tp.colour = AircraftSprites::airlineColour(icao);
+                    pts.push_back(tp);
+                }
+                traffic.update(pts, ms);
             }
-            traffic.update(pts, ms);
         }
         for (int k = 0; k < 3; ++k)
         {

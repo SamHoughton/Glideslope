@@ -79,8 +79,11 @@ namespace
             const float sec = min((now - t.posMs) / 1000.0f, kMaxDeadReckonSec);
             const float km  = p.gsKt * 1.852f * sec / 3600.0f;
             const float hdg = p.heading * (float)M_PI / 180.0f;
-            lat += km * cosf(hdg) / 111.2;
-            lon += km * sinf(hdg) / (111.32 * cos(p.lat * M_PI / 180.0));
+            lat = max(-89.9, min(89.9, lat + km * cosf(hdg) / 111.2));
+            const double cosLat = max(1e-4, cos(p.lat * M_PI / 180.0));
+            lon += km * sinf(hdg) / (111.32 * cosLat);
+            if (lon > 180.0) lon -= 360.0;
+            else if (lon < -180.0) lon += 360.0;
         }
         MapRenderer::project(lat, lon, x, y);
     }

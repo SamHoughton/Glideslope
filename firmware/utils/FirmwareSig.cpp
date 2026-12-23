@@ -5,10 +5,21 @@
 
 void FirmwareSig::begin(size_t total)
 {
+    abort();
     _total = total;
     _seen = 0;
     mbedtls_sha256_init(&_sha);
     mbedtls_sha256_starts_ret(&_sha, 0);
+    _active = true;
+}
+
+void FirmwareSig::abort()
+{
+    if (_active)
+    {
+        mbedtls_sha256_free(&_sha);
+        _active = false;
+    }
 }
 
 void FirmwareSig::update(const uint8_t *data, size_t n)
@@ -35,9 +46,11 @@ void FirmwareSig::update(const uint8_t *data, size_t n)
 
 FirmwareSig::Result FirmwareSig::finish()
 {
+    if (!_active) return Bad;
     uint8_t hash[32];
     mbedtls_sha256_finish_ret(&_sha, hash);
     mbedtls_sha256_free(&_sha);
+    _active = false;
     if (_total <= kTrailer || _seen != _total || memcmp(_trailer + 64, "GSSIG1v1", 8) != 0)
         return Unsigned;
 

@@ -14,21 +14,45 @@ FrameCanvas        g_shownFrame;
 
 uint32_t displayFramesDrawn() { return s_framesDrawn; }
 
-void requestSplashPreview(uint32_t durationMs) { s_splashRequestMs = durationMs ? durationMs : 1; }
+void requestSplashPreview(uint32_t durationMs)
+{
+    portENTER_CRITICAL(&s_ipcMux);
+    s_splashRequestMs = durationMs ? durationMs : 1;
+    portEXIT_CRITICAL(&s_ipcMux);
+}
 
-void requestMapPreview(uint32_t durationMs) { s_mapRequestMs = durationMs ? durationMs : 1; }
+void requestMapPreview(uint32_t durationMs)
+{
+    portENTER_CRITICAL(&s_ipcMux);
+    s_mapRequestMs = durationMs ? durationMs : 1;
+    portEXIT_CRITICAL(&s_ipcMux);
+}
 
 // Ambient screen previews from the web page: 1 stats, 2 clock.
 
-void noteWebDemo() { s_demoUntil = millis() + 60000; }
+void noteWebDemo()
+{
+    const unsigned long until = nonZeroDeadline(millis(), 60000);
+    portENTER_CRITICAL(&s_ipcMux);
+    s_demoUntil = until;
+    portEXIT_CRITICAL(&s_ipcMux);
+}
 
 void requestScreenPreview(uint8_t which, uint32_t durationMs)
 {
-    s_screenPreviewUntil = millis() + durationMs;
+    const unsigned long until = nonZeroDeadline(millis(), durationMs);
+    portENTER_CRITICAL(&s_ipcMux);
+    s_screenPreviewUntil = until;
     s_screenPreview = which;
+    portEXIT_CRITICAL(&s_ipcMux);
 }
 
-void requestSpriteGallery(uint32_t durationMs) { s_galleryRequestMs = durationMs ? durationMs : 1; }
+void requestSpriteGallery(uint32_t durationMs)
+{
+    portENTER_CRITICAL(&s_ipcMux);
+    s_galleryRequestMs = durationMs ? durationMs : 1;
+    portEXIT_CRITICAL(&s_ipcMux);
+}
 
 // Replay request from the web task: 0 none, 1 real path, 2 force L→R, 3 force R→L.
 
@@ -40,29 +64,37 @@ const FrameCanvas &shownFrame() { return g_shownFrame; }
 
 void requestSkyPreview(const char *look, bool landing)
 {
-    strlcpy(s_skyPreview, look, sizeof(s_skyPreview));
-    s_skyPreviewUntil = millis() + (landing ? 45000 : 12000);
+    const unsigned long until = nonZeroDeadline(millis(), landing ? 45000 : 12000);
+    portENTER_CRITICAL(&s_ipcMux);
+    strlcpy(s_skyPreview, look ? look : "", sizeof(s_skyPreview));
+    s_skyPreviewUntil = until;
     if (landing) s_skyDemo = true;   // a landing in that sky, straight away
+    portEXIT_CRITICAL(&s_ipcMux);
 }
 void requestRunwayChangeDemo() { s_runwayDemo = true; }
 
 void requestShowcase(const char *look)
 {
+    const unsigned long until = nonZeroDeadline(millis(), 50000);
+    portENTER_CRITICAL(&s_ipcMux);
     if (look && look[0])
     {
         strlcpy(s_skyPreview, look, sizeof(s_skyPreview));
-        s_skyPreviewUntil = millis() + 50000;
+        s_skyPreviewUntil = until;
     }
     s_showcaseRequest = true;
+    portEXIT_CRITICAL(&s_ipcMux);
 }
 
 uint32_t showcaseFrameMs() { return s_frameShowMs; }
 
 void requestPanelMessage(const char *text, uint32_t ms)
 {
-    strlcpy(s_panelMsg, text, sizeof(s_panelMsg));
-    s_panelMsgMs = ms;
+    portENTER_CRITICAL(&s_ipcMux);
+    strlcpy(s_panelMsg, text ? text : "", sizeof(s_panelMsg));
+    s_panelMsgMs = ms ? ms : 1;
     s_panelMsgPending = true;
+    portEXIT_CRITICAL(&s_ipcMux);
 }
 
 void requestGoAroundDemo() { s_goAroundDemo = true; }
@@ -83,7 +115,8 @@ NeoMatrixDisplay::NeoMatrixDisplay() {}
 
 NeoMatrixDisplay::~NeoMatrixDisplay()
 {
-    if (_task) vTaskDelete(_task);
+    if (_task) { vTaskDelete(_task); _task = nullptr; }
+    if (_lock) { vSemaphoreDelete(_lock); _lock = nullptr; }
     if (_matrix)
     {
         delete _matrix;
@@ -94,6 +127,7 @@ NeoMatrixDisplay::~NeoMatrixDisplay()
 bool NeoMatrixDisplay::initialize()
 {
     _lock = xSemaphoreCreateMutex();
+    if (!_lock) return false;
 
     HUB75_I2S_CFG mxconfig(
         HardwareConfiguration::DISPLAY_MATRIX_WIDTH,
@@ -119,11 +153,17 @@ bool NeoMatrixDisplay::initialize()
     pinMode(kButtonPin, INPUT_PULLUP);
 
     _matrix = new MatrixPanel_I2S_DMA(mxconfig);
-    _matrix->begin();
-    _matrix->setRotation(g_config.display_flip ? 2 : 0);
-    _lastFlip = g_config.display_flip;
-    _matrix->setBrightness8(g_config.display_brightness);
-    _lastBrightness = g_config.display_brightness;
+    if (!_matrix || !_matrix->begin())
+    {
+        delete _matrix;
+        _matrix = nullptr;
+        return false;
+    }
+    syncConfig();
+    _matrix->setRotation(_cfg.display_flip ? 2 : 0);
+    _lastFlip = _cfg.display_flip;
+    _matrix->setBrightness8(_cfg.display_brightness);
+    _lastBrightness = _cfg.display_brightness;
     clear();
     return true;
 }
@@ -262,14 +302,14 @@ void NeoMatrixDisplay::loadLogo(Entry &e)
 void NeoMatrixDisplay::setArrivals(const InfoScreens::Arrival *rows, int n)
 {
     Lock l(_lock);
-    _arrivalCount = min(n, InfoScreens::kMaxArrivals);
+    _arrivalCount = (rows && n > 0) ? min(n, InfoScreens::kMaxArrivals) : 0;
     for (int i = 0; i < _arrivalCount; ++i) _arrivals[i] = rows[i];
 }
 
 void NeoMatrixDisplay::setDepartures(const InfoScreens::Departure *rows, int n)
 {
     Lock l(_lock);
-    _departureCount = min(n, InfoScreens::kMaxDepartures);
+    _departureCount = (rows && n > 0) ? min(n, InfoScreens::kMaxDepartures) : 0;
     for (int i = 0; i < _departureCount; ++i) _departures[i] = rows[i];
 }
 
@@ -548,11 +588,15 @@ void NeoMatrixDisplay::setOriginWeather(const Metar &m)
 {
     if (!m.valid || !m.station[0]) return;
     Lock l(_lock);
-    int slot = 0;
+    const uint32_t rawNow = millis();
+    const uint32_t now = rawNow ? rawNow : ~0u;
+    int slot = -1;
     for (int i = 0; i < 6; ++i)
     {
-        if (strcmp(_origins[i].icao, m.station) == 0) { slot = i; break; }
-        if (_origins[i].atMs < _origins[slot].atMs) slot = i;   // else the oldest
+        if (_origins[i].atMs && strcmp(_origins[i].icao, m.station) == 0) { slot = i; break; }
+        if (slot < 0) slot = i;
+        else if (!_origins[i].atMs) { if (_origins[slot].atMs) slot = i; }
+        else if (_origins[slot].atMs && (uint32_t)(now - _origins[i].atMs) > (uint32_t)(now - _origins[slot].atMs)) slot = i;
     }
     OriginWx &o = _origins[slot];
     strlcpy(o.icao, m.station, sizeof(o.icao));
@@ -561,7 +605,7 @@ void NeoMatrixDisplay::setOriginWeather(const Metar &m)
             : (strstr(m.raw, " SCT") || strstr(m.raw, " FEW")) ? 1 : 0;
     strlcpy(o.wx, m.wx, sizeof(o.wx));
     o.visM = (int16_t)min(9999, m.visM);
-    o.atMs = millis() | 1;
+    o.atMs = now;
 }
 
 bool NeoMatrixDisplay::hasOriginWeather(const char *icao)
@@ -651,14 +695,14 @@ void NeoMatrixDisplay::todayJson(String &out)
 {
     // Copied under the lock, written out after it: a web client can be slow.
     DailyStats::Spot spots[DailyStats::kMaxSpots];
-    DailyStats::RunwayCount rw[4];
+    DailyStats::RunwayCount rw[8];
     int nSpots, nRw, arr, dep, recent, avg, tight, tightMin, peakH, peakN, spotsToday, goArounds;
     char tightId[8];
     {
         Lock l(_lock);
         nSpots = _stats.spotCount();
         for (int i = 0; i < nSpots; ++i) spots[i] = _stats.spot(i);
-        nRw = _stats.runways(rw, 4);
+        nRw = _stats.runways(rw, 8);
         arr = _stats.arrivals(); dep = _stats.departures();
         recent = _stats.recentGapSec(); avg = _stats.averageGapSec();
         tight = _stats.tightestGapSec(); tightMin = _stats.tightestAtMinute();
@@ -699,7 +743,8 @@ void NeoMatrixDisplay::todayJson(String &out)
         clean(spots[i].ident, a, sizeof(a));
         clean(spots[i].what, b, sizeof(b));
         snprintf(buf, sizeof(buf), "%s{\"at\":%u,\"kind\":\"%s\",\"ident\":\"%s\",\"what\":\"%s\"}", i ? "," : "",
-                 (unsigned)spots[i].minute, spots[i].kind < 6 ? kKinds[spots[i].kind] : "other", a, b);
+                 (unsigned)spots[i].minute,
+                 spots[i].kind < (sizeof(kKinds) / sizeof(kKinds[0])) ? kKinds[spots[i].kind] : "other", a, b);
         out += buf;
     }
     out += "]}";
@@ -726,7 +771,7 @@ void NeoMatrixDisplay::displayMessage(const String &message)
     {
         Lock l(_lock);
         _message        = message;
-        _messageUntilMs = millis() + kMessageMs;
+        _messageUntilMs = nonZeroDeadline(millis(), kMessageMs);
         return;
     }
     renderMessage(message);
@@ -768,18 +813,45 @@ void NeoMatrixDisplay::renderMessage(const String &message)
     present();
 }
 
+__attribute__((noinline))
+void NeoMatrixDisplay::syncConfig()
+{
+    const uint32_t seq = g_configSeq;
+    if (_cfgLoaded && seq == _cfgSeq) return;
+    RuntimeConfig snap;
+    configSnapshot(snap);
+    _cfg.center_lat = snap.center_lat;
+    _cfg.center_lon = snap.center_lon;
+    _cfg.home_lat = snap.home_lat;
+    _cfg.home_lon = snap.home_lon;
+    _cfg.card_lead_seconds = snap.card_lead_seconds;
+    _cfg.interlude_seconds = snap.interlude_seconds;
+    _cfg.display_cycle_seconds = snap.display_cycle_seconds;
+    _cfg.screens = snap.screens;
+    _cfg.display_brightness = snap.display_brightness;
+    _cfg.night_brightness = snap.night_brightness;
+    _cfg.night_follow_sun = snap.night_follow_sun;
+    _cfg.night_watch = snap.night_watch;
+    _cfg.display_flip = snap.display_flip;
+    _cfg.display_border = snap.display_border;
+    _cfg.route_cities = snap.route_cities;
+    strlcpy(_cfg.screen_facing, snap.screen_facing, sizeof(_cfg.screen_facing));
+    _cfgSeq = seq;
+    _cfgLoaded = true;
+}
+
 void NeoMatrixDisplay::applyPanelSettings()
 {
-    const uint8_t targetBrightness = effectiveBrightness();
+    const uint8_t targetBrightness = effectiveBrightness(_cfg.display_brightness, _cfg.night_brightness, _cfg.night_follow_sun);
     if (targetBrightness != _lastBrightness)
     {
         _lastBrightness = targetBrightness;
         _matrix->setBrightness8(targetBrightness);
     }
-    if (g_config.display_flip != _lastFlip)
+    if (_cfg.display_flip != _lastFlip)
     {
-        _lastFlip = g_config.display_flip;
-        _matrix->setRotation(g_config.display_flip ? 2 : 0);
+        _lastFlip = _cfg.display_flip;
+        _matrix->setRotation(_cfg.display_flip ? 2 : 0);
         _forceFull = true;
     }
 }
@@ -793,7 +865,7 @@ void NeoMatrixDisplay::pollButton(unsigned long now)
         static const char *const kNames[] = {"AUTO", "MAP", "ARRIVALS", "STATS", "WEATHER"};
         _mode = (Mode)(((uint8_t)_mode + 1) % 5);
         snprintf(_caption, sizeof(_caption), "%s", kNames[(uint8_t)_mode]);
-        _captionUntilMs = now + kCaptionMs;
+        _captionUntilMs = nonZeroDeadline(now, kCaptionMs);
         Log.printf("Display: button -> %s mode\n", _caption);
     }
     if (down != _buttonDown) _buttonChangeMs = now;

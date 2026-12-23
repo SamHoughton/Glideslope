@@ -142,7 +142,7 @@ public:
     // The year so far (9.0), from the logbook: on the stats screen from 26
     // December to 2 January (and on demand).
     void setYear(const Logbook::Year &y);
-    void noteCrosswindLanding();   // at touchdown, under the lock (9.1)
+    void noteCrosswindLanding(unsigned long now = 0);   // at touchdown, under the lock (9.1)
     bool takeNewAirline(char *code, size_t len);   // see DailyStats (9.1)
     // Every aircraft in range for the web page's live map (9.1); with
     // withAirport, the runways and holding stacks too.
@@ -236,6 +236,7 @@ private:
     FlyAcross::Path      _path;            // from the incoming flight's track + vertical rate
     // Ambient screen (map / scanning) state (display task only)
     bool                 _ambientActive  = false;
+    bool                 _ambientFading  = false;
     unsigned long        _ambientSinceMs = 0;
     unsigned long        _ambientUntilMs = 0;
     TrafficTracker       _traffic;               // guarded by _lock
@@ -252,7 +253,7 @@ private:
     unsigned long        _spotStartMs = 0;
     // The route globe: the latest card's flight with both airports known.
     Globe::Route         _globe;
-    void                 noteGlobe(const Entry &e);
+    void                 noteGlobe(const Entry &e, unsigned long now);
     void                 refreshGlobe(unsigned long now);
     int                  statsPages() const;
     // Logbook news and records.
@@ -287,6 +288,7 @@ private:
     // page, back to the card for good 40 s out (renderLanding comes first
     // every frame, so a landing always plays).
     uint8_t              _storyPage = 0;     // 0 card, 1 globe, 2 aircraft
+    bool                 _storyFading = false;
     unsigned long        _storyFadeMs = 0;
     uint8_t              storyPage(unsigned long now, uint32_t &pageMs);
     // renderFrame's stages (adapters/DisplayRhythm.cpp).
@@ -337,6 +339,31 @@ private:
     String               _message;
     unsigned long        _messageUntilMs = 0;
 
+    // Compact Core-0 copy of the display-relevant RuntimeConfig fields,
+    // refreshed only when g_configSeq changes (avoids torn cross-core reads
+    // of doubles / strings without holding a full ~720 B RuntimeConfig in BSS).
+    struct DisplayCfg
+    {
+        float    center_lat = 0, center_lon = 0;
+        float    home_lat = 0, home_lon = 0;
+        uint16_t card_lead_seconds = 90;
+        uint16_t interlude_seconds = 10;
+        uint16_t display_cycle_seconds = 15;
+        uint16_t screens = 0x1FF;
+        uint8_t  display_brightness = 128;
+        uint8_t  night_brightness = 30;
+        bool     night_follow_sun = false;
+        bool     night_watch = false;
+        bool     display_flip = false;
+        bool     display_border = true;
+        bool     route_cities = true;
+        char     screen_facing[8] = "N";
+    };
+    DisplayCfg _cfg;
+    uint32_t   _cfgSeq = 0;
+    bool       _cfgLoaded = false;
+    void       syncConfig();
+
     bool    _forceFull      = true;
     uint8_t _lastBrightness = 0;
     bool    _lastFlip       = false;
@@ -356,7 +383,7 @@ private:
     bool renderLanding(unsigned long now);
     void startScene(unsigned long now, LandingScene::Kind kind, bool demo);
     // Showcase (display task only)
-    bool          _showcaseActive = false;
+    volatile bool _showcaseActive = false;
     unsigned long _showcaseStartMs = 0;
     uint8_t       _showcaseStep = 0;
     void startShowcase(unsigned long now);
@@ -365,12 +392,12 @@ private:
     bool isArrival(const Entry &e) const;
     float entryEta(const Entry &e, unsigned long now) const;
     int  dueIndex(unsigned long now, bool imminentOnly) const;
-    bool screenAvailable(Screen s) const;
-    void nextScreen();
+    bool screenAvailable(Screen s, unsigned long now) const;
+    void nextScreen(unsigned long now);
     unsigned long screenDwellMs(Screen s) const;
     void renderMessage(const String &message);
     void applyPanelSettings();
-    bool renderSpriteGallery();
+    bool renderSpriteGallery(unsigned long now);
     // Push the work frame to the panel, sending only changed pixels.
     void present();
 };

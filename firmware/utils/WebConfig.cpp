@@ -23,6 +23,8 @@ WebServer library to avoid framework include-path issues.
 #include <Update.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
+#include <esp_timer.h>
+#include <math.h>
 #include "utils/HeapWatch.h"
 #include "utils/HttpRequest.h"
 #include "utils/TlsArena.h"
@@ -62,14 +64,27 @@ String WebConfig::header(const String &raw, const char *name)
 }
 
 
+bool WebConfig::tokenMatches(const String &supplied) const
+{
+    const size_t expectedLen = strlen(_token);
+    if (expectedLen == 0 || supplied.length() != expectedLen) return false;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < expectedLen; ++i)
+        diff |= (uint8_t)(supplied[i] ^ _token[i]);
+    return diff == 0;
+}
+
 bool WebConfig::hostAllowed(const String &hostPort)
 {
     String host = hostPort;
     const int colon = host.indexOf(':');
     if (colon >= 0) host = host.substring(0, colon);
     host.toLowerCase();
-    return host == "glideslope.local" || host == "glideslope" ||
-           host == WiFi.localIP().toString() || host == WiFi.softAPIP().toString();
+    if (host == "glideslope.local" || host == "glideslope" || host == WiFi.localIP().toString())
+        return true;
+    if ((WiFi.getMode() & WIFI_AP) && host == WiFi.softAPIP().toString())
+        return true;
+    return false;
 }
 
 bool WebConfig::needsToken(const String &p)
@@ -98,7 +113,7 @@ void WebConfig::loop()
     const bool low = ESP.getFreeHeap() < kMinHeapToServe;
     if (!low) lowSinceMs = 0;
     else if (!lowSinceMs) lowSinceMs = millis() | 1;
-    if (g_netBusy || low)
+    if (g_netBusy || low || !webTryEnterBusy())
     {
         StageTrace::mark(StageTrace::Web, StageTrace::WebAccept, g_netBusy ? 1 : 2);   // standing aside, and why
         // Short of heap for 5 s: turn waiting browsers away rather than leave
@@ -111,9 +126,9 @@ void WebConfig::loop()
         delay(20);
         return;
     }
+    struct Busy { ~Busy() { webLeaveBusy(); } } busy;   // already entered atomically above
     WiFiClient client = _server.accept();
     if (!client) { StageTrace::mark(StageTrace::Web, StageTrace::WebIdle); return; }
-    struct Busy { Busy() { g_webBusy = true; } ~Busy() { g_webBusy = false; } } busy;   // while this request is handled
     ++_requests;
     // Accepted sockets block with no limit by default: a browser that stops
     // reading (background tab, phone asleep) would hang the web task. Bound
@@ -126,17 +141,25 @@ void WebConfig::loop()
     raw.reserve(1024);   // a phone's headers run past 512; past the reserve each byte was a realloc (9.1.4)
     bool headersRead = false;
     unsigned long t0 = millis();
+    char hbuf[256];
     while (client.connected() && millis() - t0 < 2000 && !headersRead)
     {
-        while (client.available() && !headersRead)
+        int avail = client.available();
+        if (avail > 0)
         {
-            raw += (char)client.read();
-            if (raw.endsWith("\r\n\r\n"))
-                headersRead = true;
-            if (raw.length() > 4096) { client.stop(); return; }   // no request needs headers this long
+            // Read up to CRLFCRLF cleanly (byte-by-byte only near end? No: small peek/read loop).
+            // Never read past the header boundary into the POST body.
+            while (client.available() && !headersRead)
+            {
+                const char ch = (char)client.read();
+                raw += ch;
+                if (raw.endsWith("\r\n\r\n")) headersRead = true;
+                else if (raw.length() > 4096) { client.stop(); return; }
+            }
         }
-        if (!headersRead) delay(1);
+        else delay(1);
     }
+    (void)hbuf;
     if (!headersRead) { client.stop(); return; }
 
     // ── Parse request line ─────────────────────────────────────────────────
@@ -154,6 +177,8 @@ void WebConfig::loop()
         client.stop();
         return;
     }
+    const String suppliedTok = header(raw, "X-Glideslope-Token");
+    const bool tokOk = tokenMatches(suppliedTok);
     if (r.method == "POST")
     {
         const String origin = header(raw, "Origin");
@@ -169,7 +194,8 @@ void WebConfig::loop()
             // At most every 20 s: someone at the board reads it off the panel.
             if (!_tokenShownMs || millis() - _tokenShownMs > 20000)
             {
-                _tokenShownMs = millis();
+                const unsigned long t = millis();
+                _tokenShownMs = t ? t : ~0UL;
                 char msg[20];
                 snprintf(msg, sizeof(msg), "CODE %s", _token);
                 requestPanelMessage(msg, 30000);
@@ -179,11 +205,30 @@ void WebConfig::loop()
             return;
         }
         r.allowUnsigned = header(raw, "X-Glideslope-Unsigned") == "1";
-        if (needsToken(r.path) && header(raw, "X-Glideslope-Token") != _token)
+        if (needsToken(r.path))
         {
-            sendHttp(client, 401, "application/json", "{\"ok\":false,\"error\":\"code needed\"}");
-            client.stop();
-            return;
+            const unsigned long nowMs = millis();
+            if (_authLockUntilMs && (long)(nowMs - _authLockUntilMs) < 0)
+            {
+                sendHttp(client, 429, "application/json", "{\"ok\":false,\"error\":\"too many wrong codes; try again shortly\"}");
+                client.stop();
+                return;
+            }
+            if (!tokOk)
+            {
+                if (suppliedTok.length() > 0)
+                {
+                    if (_authFails < 8) ++_authFails;
+                    static const uint16_t kBackoffMs[] = {1000, 2000, 5000, 15000, 30000};
+                    const uint16_t wait = kBackoffMs[min((int)_authFails - 1, 4)];
+                    _authLockUntilMs = (nowMs + wait) ? (nowMs + wait) : 1UL;
+                }
+                sendHttp(client, 401, "application/json", "{\"ok\":false,\"error\":\"code needed\"}");
+                client.stop();
+                return;
+            }
+            _authFails = 0;
+            _authLockUntilMs = 0;
         }
     }
 
@@ -191,20 +236,49 @@ void WebConfig::loop()
     if (r.method == "POST")
     {
         const long cl = HttpRequest::contentLength(raw);
-        if (cl >= 0)
+        const bool streaming = (r.path == "/api/update" || r.path == "/api/airport" || r.path == "/api/logo");
+        const bool expectsBody = (r.path == "/api/config" || r.path == "/api/liveries");
+        if (cl < 0)
+        {
+            if (expectsBody)
+            {
+                sendHttp(client, 411, "application/json", "{\"ok\":false,\"error\":\"Content-Length required\"}");
+                client.stop();
+                return;
+            }
+        }
+        else if (!streaming && cl >= 8192)
+        {
+            sendHttp(client, 413, "application/json", "{\"ok\":false,\"error\":\"request too large\"}");
+            client.stop();
+            return;
+        }
+        else
         {
             int bodyLen = (int)cl;
             r.contentLength = bodyLen;
-            // A firmware image is streamed straight to flash by its handler.
-            if (r.path == "/api/update" || r.path == "/api/airport" || r.path == "/api/logo") bodyLen = 0;
-            if (bodyLen > 0 && bodyLen < 8192)
+            if (streaming) bodyLen = 0;
+            if (bodyLen > 0)
             {
                 r.body.reserve(bodyLen + 1);
                 unsigned long bt = millis();
-                while ((int)r.body.length() < bodyLen && millis() - bt < 3000)
+                uint8_t bchunk[256];
+                while ((int)r.body.length() < bodyLen && client.connected() && millis() - bt < 3000)
                 {
-                    if (client.available()) r.body += (char)client.read();
+                    const int avail = client.available();
+                    if (avail > 0)
+                    {
+                        const int want = min((int)sizeof(bchunk), min(avail, bodyLen - (int)r.body.length()));
+                        const int n = client.read(bchunk, want);
+                        if (n > 0) r.body.concat((const char *)bchunk, n);
+                    }
                     else delay(1);
+                }
+                if ((int)r.body.length() < bodyLen)
+                {
+                    sendHttp(client, 408, "application/json", "{\"ok\":false,\"error\":\"request timed out\"}");
+                    client.stop();
+                    return;
                 }
             }
         }
@@ -217,7 +291,7 @@ void WebConfig::loop()
     // Any demo: night watch stands aside so it can be seen at night.
     if (r.path.startsWith("/api/demo/") && r.path != "/api/demo/nightwatch") noteWebDemo();
     if      (r.path == "/"                  && r.method == "GET")  handleRoot(client, header(raw, "If-None-Match") == kHtmlPageEtag);
-    else if (r.path == "/api/config"        && r.method == "GET")  handleGetConfig(client);
+    else if (r.path == "/api/config"        && r.method == "GET")  handleGetConfig(client, tokOk);
     else if (r.path == "/api/config"        && r.method == "POST") handlePostConfig(client, r);
     else if (r.path == "/api/config/reset"  && r.method == "POST") handleResetConfig(client);
     else if (r.path == "/api/restart"       && r.method == "POST") handleRestart(client);
@@ -353,10 +427,19 @@ void WebConfig::sendHttp(WiFiClient &c, int code,
 {
     const char *reason = (code == 200) ? "OK"
                        : (code == 400) ? "Bad Request"
+                       : (code == 401) ? "Unauthorized"
+                       : (code == 403) ? "Forbidden"
+                       : (code == 408) ? "Request Timeout"
+                       : (code == 411) ? "Length Required"
+                       : (code == 413) ? "Payload Too Large"
+                       : (code == 429) ? "Too Many Requests"
                        : (code == 500) ? "Internal Server Error"
                        :                 "Not Found";
     c.printf("HTTP/1.1 %d %s\r\n"
              "Content-Type: %s\r\n"
+             "X-Content-Type-Options: nosniff\r\n"
+             "X-Frame-Options: DENY\r\n"
+             "Referrer-Policy: no-referrer\r\n"
              "Content-Length: %u\r\n"
              "Connection: close\r\n\r\n",
              code, reason, contentType, (unsigned)body.length());
@@ -367,6 +450,9 @@ void WebConfig::sendHtmlDirect(WiFiClient &c, const char *html, size_t len)
 {
     c.printf("HTTP/1.1 200 OK\r\n"
              "Content-Type: text/html; charset=utf-8\r\n"
+             "X-Content-Type-Options: nosniff\r\n"
+             "X-Frame-Options: DENY\r\n"
+             "Referrer-Policy: no-referrer\r\n"
              "Content-Length: %u\r\n"
              "Connection: close\r\n\r\n",
              (unsigned)len);
@@ -415,6 +501,10 @@ void WebConfig::handleRoot(WiFiClient &c, bool cached)
     c.printf("HTTP/1.1 200 OK\r\n"
              "Content-Type: text/html; charset=utf-8\r\n"
              "Content-Encoding: gzip\r\n"
+             "X-Content-Type-Options: nosniff\r\n"
+             "X-Frame-Options: DENY\r\n"
+             "Referrer-Policy: no-referrer\r\n"
+             "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: blob: https://*.planespotters.net https://tile.openstreetmap.org; connect-src 'self' https://api.github.com https://raw.githubusercontent.com https://api.planespotters.net; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
              "Content-Length: %u\r\n"
              "ETag: %s\r\n"
              "Cache-Control: no-cache\r\n"
@@ -423,65 +513,66 @@ void WebConfig::handleRoot(WiFiClient &c, bool cached)
     sendChunked(c, kHtmlPageGz, kHtmlPageGzLen, 1024);
 }
 
-void WebConfig::handleGetConfig(WiFiClient &c)
+void WebConfig::handleGetConfig(WiFiClient &c, bool authed)
 {
+    const RuntimeConfig cfg = configSnapshot();
     JsonDocument doc;
-    doc["tar1090_host"]                  = String(g_config.tar1090_host);
-    doc["center_lat"]                    = g_config.center_lat;
-    doc["center_lon"]                    = g_config.center_lon;
-    doc["home_lat"]                      = g_config.home_lat;
-    doc["home_lon"]                      = g_config.home_lon;
-    doc["radius_km"]                     = g_config.radius_km;
-    doc["min_altitude_ft"]               = g_config.min_altitude_ft;
-    doc["display_brightness"]            = g_config.display_brightness;
-    doc["text_color_r"]                  = g_config.text_color_r;
-    doc["text_color_g"]                  = g_config.text_color_g;
-    doc["text_color_b"]                  = g_config.text_color_b;
-    doc["display_nearest_only"]          = g_config.display_nearest_only;
-    doc["display_border"]                = g_config.display_border;
-    doc["show_flight_number_with_logo"]  = g_config.show_flight_number_with_logo;
-    doc["show_aircraft_type"]            = g_config.show_aircraft_type;
-    doc["show_aircraft_registration"]    = g_config.show_aircraft_registration;
-    doc["swap_aircraft_type_reg"]        = g_config.swap_aircraft_type_reg;
-    doc["screen_facing"]                 = String(g_config.screen_facing);
-    doc["display_flip"]                  = g_config.display_flip;
-    doc["night_mode_enabled"]            = g_config.night_mode_enabled;
-    doc["night_follow_sun"]              = g_config.night_follow_sun;
-    doc["night_watch"]                   = g_config.night_watch;
-    doc["route_cities"]                  = g_config.route_cities;
-    doc["night_start_minutes"]           = g_config.night_start_minutes;
-    doc["night_end_minutes"]             = g_config.night_end_minutes;
-    doc["night_brightness"]              = g_config.night_brightness;
-    doc["utc_offset_minutes"]            = g_config.utc_offset_minutes;
-    doc["fetch_interval_seconds"]        = g_config.fetch_interval_seconds;
-    doc["local_fetch_interval_seconds"]  = g_config.local_fetch_interval_seconds;
-    doc["display_cycle_seconds"]         = g_config.display_cycle_seconds;
-    doc["card_lead_seconds"]             = g_config.card_lead_seconds;
-    doc["interlude_seconds"]             = g_config.interlude_seconds;
-    doc["screens"]                       = g_config.screens;
-    doc["aeroapi_cache_ttl_seconds"]     = g_config.aeroapi_cache_ttl_seconds;
-    doc["aeroapi_fail_cache_ttl_seconds"] = g_config.aeroapi_fail_cache_ttl_seconds;
+    doc["tar1090_host"]                  = String(cfg.tar1090_host);
+    doc["center_lat"]                    = cfg.center_lat;
+    doc["center_lon"]                    = cfg.center_lon;
+    doc["home_lat"]                      = cfg.home_lat;
+    doc["home_lon"]                      = cfg.home_lon;
+    doc["radius_km"]                     = cfg.radius_km;
+    doc["min_altitude_ft"]               = cfg.min_altitude_ft;
+    doc["display_brightness"]            = cfg.display_brightness;
+    doc["text_color_r"]                  = cfg.text_color_r;
+    doc["text_color_g"]                  = cfg.text_color_g;
+    doc["text_color_b"]                  = cfg.text_color_b;
+    doc["display_nearest_only"]          = cfg.display_nearest_only;
+    doc["display_border"]                = cfg.display_border;
+    doc["show_flight_number_with_logo"]  = cfg.show_flight_number_with_logo;
+    doc["show_aircraft_type"]            = cfg.show_aircraft_type;
+    doc["show_aircraft_registration"]    = cfg.show_aircraft_registration;
+    doc["swap_aircraft_type_reg"]        = cfg.swap_aircraft_type_reg;
+    doc["screen_facing"]                 = String(cfg.screen_facing);
+    doc["display_flip"]                  = cfg.display_flip;
+    doc["night_mode_enabled"]            = cfg.night_mode_enabled;
+    doc["night_follow_sun"]              = cfg.night_follow_sun;
+    doc["night_watch"]                   = cfg.night_watch;
+    doc["route_cities"]                  = cfg.route_cities;
+    doc["night_start_minutes"]           = cfg.night_start_minutes;
+    doc["night_end_minutes"]             = cfg.night_end_minutes;
+    doc["night_brightness"]              = cfg.night_brightness;
+    doc["utc_offset_minutes"]            = cfg.utc_offset_minutes;
+    doc["fetch_interval_seconds"]        = cfg.fetch_interval_seconds;
+    doc["local_fetch_interval_seconds"]  = cfg.local_fetch_interval_seconds;
+    doc["display_cycle_seconds"]         = cfg.display_cycle_seconds;
+    doc["card_lead_seconds"]             = cfg.card_lead_seconds;
+    doc["interlude_seconds"]             = cfg.interlude_seconds;
+    doc["screens"]                       = cfg.screens;
+    doc["aeroapi_cache_ttl_seconds"]     = cfg.aeroapi_cache_ttl_seconds;
+    doc["aeroapi_fail_cache_ttl_seconds"] = cfg.aeroapi_fail_cache_ttl_seconds;
 
     // API keys: client ID is not secret; secrets are masked so they are never
     // transmitted back to the browser, but a "***" sentinel signals they are set.
-    doc["opensky_client_id"]     = String(g_config.opensky_client_id);
-    doc["opensky_client_secret"] = (strlen(g_config.opensky_client_secret) > 0) ? "***" : "";
-    doc["opensky_priority"]      = g_config.opensky_priority;
-    doc["use_community_feeds"]   = g_config.use_community_feeds;
-    doc["ntfy_topic"]            = g_config.ntfy_topic;
-    doc["ntfy_token"]            = g_config.ntfy_token[0] ? "***" : "";
-    doc["overhead_km"]           = g_config.overhead_km;
-    doc["quiet_alerts"]          = g_config.quiet_alerts;
-    doc["quiet_start_minutes"]   = g_config.quiet_start_minutes;
-    doc["quiet_end_minutes"]     = g_config.quiet_end_minutes;
-    doc["overhead_all"]          = g_config.overhead_all;
-    doc["watchlist"]             = g_config.watchlist;
-    doc["mqtt_host"]             = g_config.mqtt_host;
-    doc["mqtt_port"]             = g_config.mqtt_port;
-    doc["mqtt_user"]             = g_config.mqtt_user;
-    doc["mqtt_pass"]             = g_config.mqtt_pass[0] ? "***" : "";
-    doc["notify_mask"]           = g_config.notify_mask;
-    doc["aeroapi_key"]           = (strlen(g_config.aeroapi_key)           > 0) ? "***" : "";
+    doc["opensky_client_id"]     = String(cfg.opensky_client_id);
+    doc["opensky_client_secret"] = (strlen(cfg.opensky_client_secret) > 0) ? "***" : "";
+    doc["opensky_priority"]      = cfg.opensky_priority;
+    doc["use_community_feeds"]   = cfg.use_community_feeds;
+    doc["ntfy_topic"]            = authed ? cfg.ntfy_topic : (cfg.ntfy_topic[0] ? "***" : "");
+    doc["ntfy_token"]            = cfg.ntfy_token[0] ? "***" : "";
+    doc["overhead_km"]           = cfg.overhead_km;
+    doc["quiet_alerts"]          = cfg.quiet_alerts;
+    doc["quiet_start_minutes"]   = cfg.quiet_start_minutes;
+    doc["quiet_end_minutes"]     = cfg.quiet_end_minutes;
+    doc["overhead_all"]          = cfg.overhead_all;
+    doc["watchlist"]             = cfg.watchlist;
+    doc["mqtt_host"]             = cfg.mqtt_host;
+    doc["mqtt_port"]             = cfg.mqtt_port;
+    doc["mqtt_user"]             = cfg.mqtt_user;
+    doc["mqtt_pass"]             = cfg.mqtt_pass[0] ? "***" : "";
+    doc["notify_mask"]           = cfg.notify_mask;
+    doc["aeroapi_key"]           = (strlen(cfg.aeroapi_key)           > 0) ? "***" : "";
 
     String out;
     serializeJson(doc, out);
@@ -507,23 +598,38 @@ void WebConfig::handlePostConfig(WiFiClient &c, const Req &r)
     // loop and display never see half the new settings.
     RuntimeConfig next = configSnapshot();
 
+    auto clampInt = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
     // ArduinoJson "| current" idiom: keeps existing value when key is absent
+    if (doc["tar1090_host"].is<const char *>())
     {
-        const char *v = doc["tar1090_host"] | next.tar1090_host;
-        strncpy(next.tar1090_host, v, sizeof(next.tar1090_host) - 1);
-        next.tar1090_host[sizeof(next.tar1090_host) - 1] = '\0';
+        String h = doc["tar1090_host"].as<const char *>();
+        h.trim();
+        bool valid = true;
+        for (size_t i = 0; i < h.length(); ++i)
+        {
+            const unsigned char ch = (unsigned char)h[i];
+            if (!(isalnum(ch) || ch == '.' || ch == '-' || ch == ':')) { valid = false; break; }
+        }
+        if (valid) strlcpy(next.tar1090_host, h.c_str(), sizeof(next.tar1090_host));
     }
-    next.center_lat   = doc["center_lat"]   | next.center_lat;
-    next.center_lon   = doc["center_lon"]   | next.center_lon;
-    next.home_lat     = doc["home_lat"]     | next.home_lat;
-    next.home_lon     = doc["home_lon"]     | next.home_lon;
-    next.radius_km    = doc["radius_km"]    | next.radius_km;
-    next.min_altitude_ft = doc["min_altitude_ft"] | next.min_altitude_ft;
+    {
+        double lat = doc["center_lat"] | next.center_lat;
+        double lon = doc["center_lon"] | next.center_lon;
+        double hlat = doc["home_lat"] | next.home_lat;
+        double hlon = doc["home_lon"] | next.home_lon;
+        double rad = doc["radius_km"] | next.radius_km;
+        if (isfinite(lat)  && lat >= -89.9  && lat <= 89.9)   next.center_lat = lat;
+        if (isfinite(lon)  && lon >= -180.0 && lon <= 180.0)  next.center_lon = lon;
+        if (isfinite(hlat) && hlat >= -89.9 && hlat <= 89.9)  next.home_lat   = hlat;
+        if (isfinite(hlon) && hlon >= -180.0 && hlon <= 180.0) next.home_lon  = hlon;
+        if (isfinite(rad)  && rad >= 1.0    && rad <= 500.0)  next.radius_km  = rad;
+    }
+    next.min_altitude_ft = clampInt(doc["min_altitude_ft"] | next.min_altitude_ft, -1, 60000);
 
-    next.display_brightness = (uint8_t)(doc["display_brightness"] | (int)next.display_brightness);
-    next.text_color_r       = (uint8_t)(doc["text_color_r"]       | (int)next.text_color_r);
-    next.text_color_g       = (uint8_t)(doc["text_color_g"]       | (int)next.text_color_g);
-    next.text_color_b       = (uint8_t)(doc["text_color_b"]       | (int)next.text_color_b);
+    next.display_brightness = (uint8_t)clampInt(doc["display_brightness"] | (int)next.display_brightness, 1, 255);
+    next.text_color_r       = (uint8_t)clampInt(doc["text_color_r"]       | (int)next.text_color_r,       0, 255);
+    next.text_color_g       = (uint8_t)clampInt(doc["text_color_g"]       | (int)next.text_color_g,       0, 255);
+    next.text_color_b       = (uint8_t)clampInt(doc["text_color_b"]       | (int)next.text_color_b,       0, 255);
 
     next.display_nearest_only         = doc["display_nearest_only"]         | next.display_nearest_only;
     next.display_border               = doc["display_border"]               | next.display_border;
@@ -541,22 +647,23 @@ void WebConfig::handlePostConfig(WiFiClient &c, const Req &r)
     next.night_follow_sun      = doc["night_follow_sun"]      | next.night_follow_sun;
     next.night_watch           = doc["night_watch"]           | next.night_watch;
     next.route_cities          = doc["route_cities"]          | next.route_cities;
-    next.night_start_minutes   = (uint16_t)(doc["night_start_minutes"] | (int)next.night_start_minutes);
-    next.night_end_minutes     = (uint16_t)(doc["night_end_minutes"]   | (int)next.night_end_minutes);
-    next.night_brightness      = (uint8_t)(doc["night_brightness"]     | (int)next.night_brightness);
-    next.utc_offset_minutes    = doc["utc_offset_minutes"]    | next.utc_offset_minutes;
+    next.night_start_minutes   = (uint16_t)clampInt(doc["night_start_minutes"] | (int)next.night_start_minutes, 0, 1439);
+    next.night_end_minutes     = (uint16_t)clampInt(doc["night_end_minutes"]   | (int)next.night_end_minutes,   0, 1439);
+    next.night_brightness      = (uint8_t)clampInt(doc["night_brightness"]     | (int)next.night_brightness,    0, 255);
+    next.utc_offset_minutes    = clampInt(doc["utc_offset_minutes"] | next.utc_offset_minutes, -720, 840);
 
     next.opensky_priority              = doc["opensky_priority"]              | next.opensky_priority;
     next.use_community_feeds           = doc["use_community_feeds"]           | next.use_community_feeds;
     next.notify_mask                   = doc["notify_mask"]                   | next.notify_mask;
-    next.overhead_km                   = doc["overhead_km"]                   | next.overhead_km;
-    if (next.overhead_km < 0) next.overhead_km = 0;
-    if (next.overhead_km > 20) next.overhead_km = 20;
+    {
+        float okm = doc["overhead_km"] | next.overhead_km;
+        if (isfinite(okm)) next.overhead_km = okm < 0 ? 0 : (okm > 20 ? 20 : okm);
+    }
     next.overhead_all                  = doc["overhead_all"]                  | next.overhead_all;
     next.quiet_alerts                  = doc["quiet_alerts"]                  | next.quiet_alerts;
-    next.quiet_start_minutes           = (uint16_t)min(1439, (int)(doc["quiet_start_minutes"] | (int)next.quiet_start_minutes));
-    next.quiet_end_minutes             = (uint16_t)min(1439, (int)(doc["quiet_end_minutes"] | (int)next.quiet_end_minutes));
-    next.mqtt_port                     = (uint16_t)(doc["mqtt_port"] | (int)next.mqtt_port);
+    next.quiet_start_minutes           = (uint16_t)clampInt(doc["quiet_start_minutes"] | (int)next.quiet_start_minutes, 0, 1439);
+    next.quiet_end_minutes             = (uint16_t)clampInt(doc["quiet_end_minutes"]   | (int)next.quiet_end_minutes,   0, 1439);
+    next.mqtt_port                     = (uint16_t)clampInt(doc["mqtt_port"] | (int)next.mqtt_port, 1, 65535);
     if (doc["watchlist"].is<const char *>()) strlcpy(next.watchlist, doc["watchlist"].as<const char *>(), sizeof(next.watchlist));
     if (doc["mqtt_host"].is<const char *>())
     {
@@ -575,7 +682,13 @@ void WebConfig::handlePostConfig(WiFiClient &c, const Req &r)
         // Trimmed: a topic pasted with a stray space would silently go nowhere.
         String t = doc["ntfy_topic"].as<const char *>();
         t.trim();
-        strlcpy(next.ntfy_topic, t.c_str(), sizeof(next.ntfy_topic));
+        if (t != "***")
+        {
+            bool clean = true;
+            for (size_t i = 0; i < t.length(); ++i)
+                if ((unsigned char)t[i] < 0x21 || (unsigned char)t[i] == 0x7F) { clean = false; break; }
+            if (clean) strlcpy(next.ntfy_topic, t.c_str(), sizeof(next.ntfy_topic));
+        }
     }
     {
         const char *v = doc["ntfy_token"] | "";
@@ -583,14 +696,14 @@ void WebConfig::handlePostConfig(WiFiClient &c, const Req &r)
             strlcpy(next.ntfy_token, v, sizeof(next.ntfy_token));   // "" clears it
     }
 
-    next.fetch_interval_seconds        = doc["fetch_interval_seconds"]        | next.fetch_interval_seconds;
-    next.local_fetch_interval_seconds  = doc["local_fetch_interval_seconds"]  | next.local_fetch_interval_seconds;
-    next.display_cycle_seconds         = doc["display_cycle_seconds"]         | next.display_cycle_seconds;
-    next.card_lead_seconds             = doc["card_lead_seconds"]             | next.card_lead_seconds;
-    next.interlude_seconds             = doc["interlude_seconds"]             | next.interlude_seconds;
+    next.fetch_interval_seconds        = clampInt(doc["fetch_interval_seconds"]        | next.fetch_interval_seconds,        1, 3600);
+    next.local_fetch_interval_seconds  = clampInt(doc["local_fetch_interval_seconds"]  | next.local_fetch_interval_seconds,  1, 3600);
+    next.display_cycle_seconds         = clampInt(doc["display_cycle_seconds"]         | next.display_cycle_seconds,         1, 600);
+    next.card_lead_seconds             = clampInt(doc["card_lead_seconds"]             | next.card_lead_seconds,             30, 600);
+    next.interlude_seconds             = clampInt(doc["interlude_seconds"]             | next.interlude_seconds,             0, 120);
     next.screens                       = (uint16_t)(doc["screens"]            | (int)next.screens);
-    next.aeroapi_cache_ttl_seconds     = doc["aeroapi_cache_ttl_seconds"]      | next.aeroapi_cache_ttl_seconds;
-    next.aeroapi_fail_cache_ttl_seconds = doc["aeroapi_fail_cache_ttl_seconds"] | next.aeroapi_fail_cache_ttl_seconds;
+    next.aeroapi_cache_ttl_seconds     = clampInt(doc["aeroapi_cache_ttl_seconds"]      | next.aeroapi_cache_ttl_seconds,     60, 86400);
+    next.aeroapi_fail_cache_ttl_seconds = clampInt(doc["aeroapi_fail_cache_ttl_seconds"] | next.aeroapi_fail_cache_ttl_seconds, 10, 86400);
 
     // API keys — only update when the posted value is non-empty and not the
     // mask sentinel "***".  Empty / absent = keep the current value intact.
@@ -658,26 +771,50 @@ void WebConfig::handleWifiReset(WiFiClient &c)
 // under a lock, so the web task never reads a FlightInfo that is being rewritten.
 void WebConfig::setCurrentFlight(const FlightInfo *f)
 {
-    JsonDocument doc;
-    doc["active"] = (f != nullptr);
-    if (f)
+    // Avoid 1 Hz JsonDocument + String churn when nothing displayed has changed.
+    static bool s_lastActive = false;
+    static uint64_t s_lastHash = 0;
+    if (!f)
     {
-        const String ident = f->ident.length() ? f->ident : f->ident_icao;
-        doc["ident"]         = ident;
-        doc["flight"]        = f->ident_iata.length() ? f->ident_iata : ident;
-        doc["airline_name"]  = f->airline_display_name_full.length() ? f->airline_display_name_full
-                             : f->operator_icao.length()             ? f->operator_icao
-                             : f->operator_code;
-        doc["origin"]        = f->origin.code_iata.length()      ? f->origin.code_iata      : f->origin.code_icao;
-        doc["dest"]          = f->destination.code_iata.length() ? f->destination.code_iata : f->destination.code_icao;
-        doc["aircraft_name"] = f->aircraft_display_name_short.length()
-                                 ? f->aircraft_display_name_short : f->aircraft_code;
-        doc["registration"]  = f->registration;
-        doc["altitude_ft"]   = isnan(f->baro_altitude) ? 0 : (int)round(f->baro_altitude);
-        doc["speed_kt"]      = isnan(f->velocity)      ? 0 : (int)round(f->velocity);
-        doc["heading_deg"]   = isnan(f->heading)       ? 0 : (int)round(f->heading);
-        doc["vspeed_fpm"]    = isnan(f->vertical_rate) ? 0 : (int)round(f->vertical_rate);
+        if (!s_lastActive) return;
+        s_lastActive = false;
+        s_lastHash = 0;
+        if (_displayMutex) xSemaphoreTake(_displayMutex, portMAX_DELAY);
+        _displayJson = "{\"active\":false}";
+        if (_displayMutex) xSemaphoreGive(_displayMutex);
+        return;
     }
+    const int alt = isnan(f->baro_altitude) ? 0 : (int)round(f->baro_altitude);
+    const int spd = isnan(f->velocity)      ? 0 : (int)round(f->velocity);
+    const int hdg = isnan(f->heading)       ? 0 : (int)round(f->heading);
+    const int vs  = isnan(f->vertical_rate) ? 0 : (int)round(f->vertical_rate);
+    char sig[96];
+    snprintf(sig, sizeof(sig), "%s|%s|%s|%s|%s|%d|%d|%d|%d",
+             f->ident.c_str(), f->origin.code_iata.c_str(), f->destination.code_iata.c_str(),
+             f->registration.c_str(), f->aircraft_code.c_str(), alt, spd, hdg, vs);
+    uint64_t h = 14695981039346656037ULL;
+    for (const char *p = sig; *p; ++p) h = (h ^ (uint8_t)*p) * 1099511628211ULL;
+    if (s_lastActive && h == s_lastHash) return;
+    s_lastActive = true;
+    s_lastHash = h;
+
+    JsonDocument doc;
+    doc["active"] = true;
+    const String ident = f->ident.length() ? f->ident : f->ident_icao;
+    doc["ident"]         = ident;
+    doc["flight"]        = f->ident_iata.length() ? f->ident_iata : ident;
+    doc["airline_name"]  = f->airline_display_name_full.length() ? f->airline_display_name_full
+                         : f->operator_icao.length()             ? f->operator_icao
+                         : f->operator_code;
+    doc["origin"]        = f->origin.code_iata.length()      ? f->origin.code_iata      : f->origin.code_icao;
+    doc["dest"]          = f->destination.code_iata.length() ? f->destination.code_iata : f->destination.code_icao;
+    doc["aircraft_name"] = f->aircraft_display_name_short.length()
+                             ? f->aircraft_display_name_short : f->aircraft_code;
+    doc["registration"]  = f->registration;
+    doc["altitude_ft"]   = alt;
+    doc["speed_kt"]      = spd;
+    doc["heading_deg"]   = hdg;
+    doc["vspeed_fpm"]    = vs;
     String json;
     serializeJson(doc, json);
 
@@ -700,7 +837,7 @@ void WebConfig::handleGetStatus(WiFiClient &c)
     JsonDocument doc;
     doc["version"]        = GLIDESLOPE_VERSION;
     doc["built"]          = __DATE__ " " __TIME__;
-    doc["uptime_s"]       = millis() / 1000;
+    doc["uptime_s"]       = (uint64_t)(esp_timer_get_time() / 1000000ULL);
     doc["last_reset"]     = StageTrace::lastReset();
     doc["image"]          = ImageCheck::state();
     doc["update_error"]   = Ota::lastError();
@@ -768,20 +905,24 @@ void WebConfig::setWeather(const char *metar)
 // leaves the running firmware untouched.
 void WebConfig::handleUpdate(WiFiClient &c, int length, bool allowUnsigned)
 {
+    uint8_t buf[1024];   // shared between upload and fail-drain to keep webcfg stack lean
     auto fail = [&](const char *why) {
         Log.printf("Update: failed: %s\n", why);
         // Read (and discard) the rest of the upload first: closing with unread
         // data resets the connection and the browser never sees the reason.
-        uint8_t sink[512];
         const unsigned long t0 = millis();
         while (c.connected() && millis() - t0 < 20000)
         {
             esp_task_wdt_reset();
-            if (c.available()) { c.read(sink, sizeof(sink)); continue; }
+            if (c.available()) { c.read(buf, sizeof(buf)); continue; }
             delay(5);
             if (!c.available()) { delay(50); if (!c.available()) break; }
         }
-        String body = String("{\"ok\":false,\"error\":\"") + why + "\"}";
+        JsonDocument err;
+        err["ok"] = false;
+        err["error"] = why;
+        String body;
+        serializeJson(err, body);
         sendHttp(c, 400, "application/json", body);
     };
     if (length <= 0) { fail("empty upload"); return; }
@@ -799,12 +940,13 @@ void WebConfig::handleUpdate(WiFiClient &c, int length, bool allowUnsigned)
     }
     requestPanelMessage("UPDATING");
 
-    uint8_t buf[1024];
     int got = 0, lastTenth = -1;
-    unsigned long lastData = millis();
+    const unsigned long startMs = millis();
+    unsigned long lastData = startMs;
     while (got < length)
     {
         esp_task_wdt_reset();
+        if (millis() - startMs > 120000UL) break;   // overall upload cap (anti-Slowloris)
         const int avail = c.available();
         // The first read must hold the image header (checked by the writer).
         if (avail <= 0 || (got == 0 && avail < 36 && length >= 36))
@@ -846,8 +988,11 @@ void WebConfig::handleUpdate(WiFiClient &c, int length, bool allowUnsigned)
 void WebConfig::handleAirport(WiFiClient &c, int length)
 {
     auto reply = [&](bool ok, const String &msg) {
-        String body = ok ? String("{\"ok\":true,\"airport\":\"") + msg + "\"}"
-                         : String("{\"ok\":false,\"error\":\"") + msg + "\"}";
+        JsonDocument d;
+        d["ok"] = ok;
+        d[ok ? "airport" : "error"] = msg;
+        String body;
+        serializeJson(d, body);
         sendHttp(c, ok ? 200 : 400, "application/json", body);
     };
     // Read an upload that won't be kept all the same: replying with unread
@@ -858,6 +1003,7 @@ void WebConfig::handleAirport(WiFiClient &c, int length)
         const unsigned long t0 = millis();
         while (left > 0 && c.connected() && millis() - t0 < 10000)
         {
+            esp_task_wdt_reset();
             const int n = c.read(sink, min((int)sizeof(sink), left));
             if (n > 0) left -= n; else delay(2);
         }
@@ -869,36 +1015,46 @@ void WebConfig::handleAirport(WiFiClient &c, int length)
 
     const char *tmp = "/airport.tmp";
     File f = LittleFS.open(tmp, "w");
-    if (!f) { reply(false, "cannot write to the file system"); return; }
+    if (!f) { refuse("cannot write to the file system"); return; }
     uint8_t buf[512];
     int got = 0;
-    unsigned long lastData = millis();
-    while (got < length && c.connected() && millis() - lastData < 10000)
+    bool writeOk = true;
+    const unsigned long startMs = millis();
+    unsigned long lastData = startMs;
+    while (got < length && c.connected() && millis() - lastData < 10000 && millis() - startMs < 15000)
     {
+        esp_task_wdt_reset();
         const int n = c.read(buf, min((int)sizeof(buf), length - got));
         if (n <= 0) { delay(2); continue; }
-        f.write(buf, n);
+        if ((int)f.write(buf, n) != n) { writeOk = false; break; }
         got += n;
         lastData = millis();
     }
     f.close();
-    if (got != length) { LittleFS.remove(tmp); reply(false, "upload interrupted"); return; }
+    if (!writeOk || got != length) { LittleFS.remove(tmp); reply(false, writeOk ? "upload interrupted" : "storage write failed"); return; }
 
     // Check it before replacing the current pack.
     f = LittleFS.open(tmp, "r");
-    const String header = f.readStringUntil((char)10);   // newline ends the header
+    if (!f) { LittleFS.remove(tmp); reply(false, "cannot read temporary pack"); return; }
+    char hbuf[4096];
+    const size_t hlen = f.readBytesUntil('\n', hbuf, sizeof(hbuf) - 1);
+    hbuf[hlen] = '\0';
     const size_t rest = f.size() - f.position();
     f.close();
     Airport a;
     String error;
-    if (!AirportPack::parseHeader(header.c_str(), a, error) || rest != AirportPack::kMapBytes)
+    if (!AirportPack::parseHeader(hbuf, a, error) || rest != AirportPack::kMapBytes)
     {
         LittleFS.remove(tmp);
         reply(false, error.length() ? error : String("map is the wrong size"));
         return;
     }
-    LittleFS.remove(AirportPack::kPath);
-    LittleFS.rename(tmp, AirportPack::kPath);
+    if (!LittleFS.rename(tmp, AirportPack::kPath))
+    {
+        LittleFS.remove(tmp);
+        reply(false, "could not install airport pack");
+        return;
+    }
     Log.printf("WebConfig: airport pack %s (%s) installed, restarting\n", a.name, a.icao);
     reply(true, a.icao);
     c.flush();
@@ -931,15 +1087,19 @@ void WebConfig::handleGetFrame(WiFiClient &c, const Req &r)
     const size_t len = FrameCanvas::W * FrameCanvas::H * sizeof(uint16_t);
     // While the code is on the panel the mirror shows nothing: reading it off
     // the panel is the proof of being at the board.
-    if (_tokenShownMs && millis() - _tokenShownMs < 32000)
+    if (_tokenShownMs)
     {
-        c.print("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\n"
-                "Connection: close\r\n\r\n");
-        uint8_t blank[3 * 33];
-        for (int k = 0; k < 33; ++k) { blank[3 * k] = k < 32 ? 255 : 32; blank[3 * k + 1] = blank[3 * k + 2] = 0; }
-        if (qparam(r.query, "z") == "1") sendChunked(c, blank, sizeof(blank), sizeof(blank));
-        else { static const uint8_t zeros[512] = {}; for (size_t n = 0; n < len; n += sizeof(zeros)) sendChunked(c, zeros, sizeof(zeros), sizeof(zeros)); }
-        return;
+        if (millis() - _tokenShownMs < 32000)
+        {
+            c.print("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\n"
+                    "Connection: close\r\n\r\n");
+            uint8_t blank[3 * 33];
+            for (int k = 0; k < 33; ++k) { blank[3 * k] = k < 32 ? 255 : 32; blank[3 * k + 1] = blank[3 * k + 2] = 0; }
+            if (qparam(r.query, "z") == "1") sendChunked(c, blank, sizeof(blank), sizeof(blank));
+            else { static const uint8_t zeros[512] = {}; for (size_t n = 0; n < len; n += sizeof(zeros)) sendChunked(c, zeros, sizeof(zeros), sizeof(zeros)); }
+            return;
+        }
+        _tokenShownMs = 0;
     }
     if (qparam(r.query, "z") == "1")
     {
@@ -1023,11 +1183,16 @@ void WebConfig::handleGetLogo(WiFiClient &c, const Req &r)
         sendHttp(c, 404, "text/plain", "no logo");
         return;
     }
-    c.printf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %u\r\n"
+    c.printf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nContent-Length: %u\r\n"
              "Cache-Control: max-age=86400\r\nConnection: close\r\n\r\n", (unsigned)LogoBook::kBytes);
     uint8_t buf[256];
     size_t n;
-    while ((n = f.read(buf, sizeof(buf))) > 0 && c.connected()) c.write(buf, n);
+    const unsigned long t0 = millis();
+    while ((n = f.read(buf, sizeof(buf))) > 0 && c.connected() && millis() - t0 < 8000)
+    {
+        esp_task_wdt_reset();
+        if (c.write(buf, n) == 0) break;
+    }
     f.close();
 }
 
@@ -1040,7 +1205,20 @@ void WebConfig::handleLogo(WiFiClient &c, const Req &r)
                  ok ? String("{\"ok\":true}") : String("{\"ok\":false,\"error\":\"") + error + "\"}");
     };
     if (qparam(r.query, "delete") == "1") { reply(LogoBook::remove(code), "no such logo"); return; }
-    if (r.contentLength != (int)LogoBook::kBytes) { reply(false, "a logo is 2048 bytes"); return; }
+    if (r.contentLength != (int)LogoBook::kBytes)
+    {
+        uint8_t sink[256];
+        int left = min(r.contentLength, 8192);
+        const unsigned long t0 = millis();
+        while (left > 0 && c.connected() && millis() - t0 < 3000)
+        {
+            esp_task_wdt_reset();
+            const int n = c.read(sink, min((int)sizeof(sink), left));
+            if (n > 0) left -= n; else delay(2);
+        }
+        reply(false, "a logo is 2048 bytes");
+        return;
+    }
     uint8_t *buf = (uint8_t *)malloc(LogoBook::kBytes);
     if (!buf) { reply(false, "no memory"); return; }
     size_t got = 0;

@@ -1,6 +1,8 @@
 #include "adapters/ReadsbParser.h"
 #include "config/RuntimeConfig.h"
+#include "config/Airport.h"
 #include "utils/GeoUtils.h"
+#include "utils/Weather.h"
 
 void ReadsbParser::buildFilter(JsonDocument &filter, const char *arrayKey)
 {
@@ -27,10 +29,15 @@ namespace
 
         // readsb reports aircraft on the ground as alt_baro "ground" (a string).
         if (a["alt_baro"].is<const char *>()) return false;
-        if (g_config.min_altitude_ft >= 0)
+        double altM = NAN;
+        if (!a["alt_baro"].isNull())
         {
-            const float altFt = a["alt_baro"] | -1.0f;
-            if (altFt >= 0 && altFt < (float)g_config.min_altitude_ft) return false;
+            altM = Weather::qnhAltitudeM(a["alt_baro"].as<double>() / 3.28084);
+            if (g_config.min_altitude_ft >= 0)
+            {
+                const double aglFt = altM * 3.28084 - g_airport.elevFt;
+                if (aglFt < (double)g_config.min_altitude_ft) return false;
+            }
         }
 
         s.icao24 = a["hex"] | "";
@@ -48,7 +55,7 @@ namespace
         s.lon = lon;
 
         // readsb units -> StateVector SI (FlightDataFetcher converts back).
-        if (!a["alt_baro"].isNull()) s.baro_altitude = a["alt_baro"].as<double>() / 3.28084;  // ft -> m
+        if (!isnan(altM)) { s.baro_altitude = altM; s.qnh_applied = true; }
         if (!a["gs"].isNull())       s.velocity      = a["gs"].as<double>() / 1.94384;        // kt -> m/s
         if (!a["track"].isNull())    s.heading       = a["track"].as<double>();
         // Climb rate: barometric, else geometric (GNSS); low down adsb.lol
@@ -79,33 +86,43 @@ int ReadsbParser::parseStream(Stream &in, const char *arrayKey, double centerLat
                               double radiusKm, std::vector<StateVector> &out)
 {
     char key[16];
-    snprintf(key, sizeof(key), "\"%s\":[", arrayKey);
+    snprintf(key, sizeof(key), "\"%s\"", arrayKey);
     if (!in.find(key)) return -1;
+
+    // Skip optional whitespace around ':' and '[' (RFC 8259).
+    auto next = [&in]() -> int {
+        if (in.available()) return in.peek();
+        const unsigned long t0 = millis();
+        while (!in.available() && millis() - t0 < 4000) delay(1);
+        return in.peek();
+    };
+    int ch;
+    while ((ch = next()) == ' ' || ch == '\n' || ch == '\r' || ch == '\t') in.read();
+    if (ch != ':') return -1;
+    in.read();
+    while ((ch = next()) == ' ' || ch == '\n' || ch == '\r' || ch == '\t') in.read();
+    if (ch != '[') return -1;
+    in.read();
 
     JsonDocument filter;
     for (const char *k : {"hex", "flight", "r", "t", "lat", "lon", "alt_baro", "gs",
                           "track", "baro_rate", "geom_rate", "seen_pos", "squawk"})
         filter[k] = true;
-    // peek() does not wait (on a TLS stream the next record may still be on
-    // its way), so wait for a byte first, up to the stream's timeout.
-    auto next = [&in]() -> int {
-        const unsigned long t0 = millis();
-        while (!in.available() && millis() - t0 < 4000) delay(1);
-        return in.peek();
-    };
     JsonDocument doc;
     const size_t reserved = out.capacity();
     int tracked = 0;
+    bool closed = false;
     for (;;)
     {
         // Skip separators and stop at the end of the array.
-        int ch;
         while ((ch = next()) == ' ' || ch == '\n' || ch == '\r' || ch == '\t' || ch == ',') in.read();
-        if (ch == ']' || ch < 0)
+        if (ch == ']')
         {
-            if (ch == ']') in.read();
+            in.read();
+            closed = true;
             break;
         }
+        if (ch < 0) break;
         if (deserializeJson(doc, in, DeserializationOption::Filter(filter))) break;
         ++tracked;
         StateVector s;
@@ -115,5 +132,5 @@ int ReadsbParser::parseStream(Stream &in, const char *arrayKey, double centerLat
         if (one(doc.as<JsonObject>(), centerLat, centerLon, radiusKm, s) && (!reserved || out.size() < reserved))
             out.push_back(s);
     }
-    return tracked;
+    return closed ? tracked : -1;
 }

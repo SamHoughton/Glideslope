@@ -47,7 +47,8 @@ private:
     // IATA code (e.g. small GA fields) so we never retry a known miss.
     std::map<String, String> _iataCache;
 
-    bool httpGet(const String &url, String &outPayload);
+    enum class GetStatus : uint8_t { Ok, NotFound, Error };
+    GetStatus httpGet(const String &url, String &outPayload);
 
     // Looks up the IATA code for an ICAO airport code.  Returns true and fills
     // outIata when a code is found.  Result (including empty-string misses) is

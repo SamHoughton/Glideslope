@@ -27,12 +27,15 @@ bool AdsbImRouteFetcher::fetchFlightInfo(const String &callsign, const String &i
     WiFiClient client;
     HTTPClient http;
     if (!http.begin(client, "http://adsb.im/api/0/routeset")) return false;
+    http.useHTTP10(true);   // avoid chunked transfer encoding on raw getStream()
     http.setTimeout(5000);
     http.setUserAgent("Glideslope (+https://github.com/SamHoughton/Glideslope)");
     http.addHeader("Content-Type", "application/json");
-    char body[64];
-    snprintf(body, sizeof(body), "{\"planes\":[{\"callsign\":\"%s\"}]}", callsign.c_str());
-    const int code = http.POST((uint8_t *)body, strlen(body));
+    JsonDocument req;
+    req["planes"][0]["callsign"] = callsign;
+    String body;
+    serializeJson(req, body);
+    const int code = http.POST((uint8_t *)body.c_str(), body.length());
     if (code != 200)
     {
         http.end();

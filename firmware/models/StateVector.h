@@ -14,6 +14,7 @@ struct StateVector
     double lon = NAN;
     double lat = NAN;
     double baro_altitude = NAN;
+    bool qnh_applied = false;
     bool on_ground = false;
     double velocity = NAN;
     double heading = NAN;

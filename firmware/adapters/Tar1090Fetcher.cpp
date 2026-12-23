@@ -24,6 +24,7 @@ bool Tar1090Fetcher::fetchStateVectors(double centerLat,
 
     HTTPClient http;
     http.begin(url);
+    http.useHTTP10(true);   // avoid chunked transfer encoding on raw getStream()
     http.setTimeout(TimingConfiguration::LOCAL_ADSB_TIMEOUT_MS);
 
     int code = http.GET();
@@ -34,28 +35,15 @@ bool Tar1090Fetcher::fetchStateVectors(double centerLat,
         return false;
     }
 
-    JsonDocument filter;
-    ReadsbParser::buildFilter(filter, "aircraft");
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(
-        doc, http.getStream(), DeserializationOption::Filter(filter));
+    std::vector<StateVector> fresh;
+    fresh.reserve(48);
+    const int tracked = ReadsbParser::parseStream(http.getStream(), "aircraft", centerLat, centerLon, radiusKm, fresh);
     http.end();
-
-    if (err)
-    {
-        Log.printf("Tar1090Fetcher: JSON parse error: %s\n", err.c_str());
-        return false;
-    }
-
-    JsonArray aircraft = doc["aircraft"].as<JsonArray>();
-    if (aircraft.isNull())
+    if (tracked < 0)
     {
         Log.println("Tar1090Fetcher: no aircraft array in response");
         return false;
     }
-
-    std::vector<StateVector> fresh;
-    const int tracked = ReadsbParser::parse(aircraft, centerLat, centerLon, radiusKm, fresh);
     outStateVectors.swap(fresh);
     Log.printf("Tar1090Fetcher: %d tracked, %u within %.0f km\n",
                tracked, (unsigned)outStateVectors.size(), radiusKm);

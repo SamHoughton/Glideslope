@@ -49,7 +49,7 @@ bool RunwayTracker::update(const std::vector<StateVector> &states, unsigned long
         f.baro_altitude = isnan(sv.baro_altitude) ? NAN : sv.baro_altitude * 3.28084;
         f.velocity      = isnan(sv.velocity) ? NAN : sv.velocity * 1.94384;
         f.vertical_rate = isnan(sv.vertical_rate) ? NAN : sv.vertical_rate * 196.85;
-        if (isnan(f.baro_altitude) || f.baro_altitude > 5000) continue;
+        if (isnan(f.baro_altitude) || f.baro_altitude - g_airport.elevFt > 5000) continue;
         const uint32_t id = (uint32_t)strtoul(sv.icao24.c_str(), nullptr, 16) | 1;
 
         char rwy[4] = "";
@@ -101,7 +101,7 @@ bool RunwayTracker::update(const std::vector<StateVector> &states, unsigned long
 
     // A different main runway. A new landing direction needs two aircraft
     // to believe it; a parallel swap (27L <-> 27R) is just noted.
-    const bool newDirection = !isnan(_mainCourse) && angleDiff(r.course, _mainCourse) > 90.0f;
+    const bool newDirection = !isnan(_mainCourse) && angleDiff(r.course, _mainCourse) >= 60.0f;
     if (newDirection && distinct(_slots[best].arrIds) < 2) return false;
 
     strlcpy(_from, _main, sizeof(_from));

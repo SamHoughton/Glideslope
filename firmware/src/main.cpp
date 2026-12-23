@@ -730,6 +730,8 @@ static void updateDepartures(const std::vector<StateVector> &states, const std::
     if (changed) g_display.setDepartures(recent, n);
 }
 
+static void startNetworkServices(bool fromSetup);
+
 void setup()
 {
     TlsArena::install();   // before any TLS: its big buffers get their own room
@@ -845,48 +847,7 @@ void setup()
         if (WiFi.status() == WL_CONNECTED)
         {
             Log.printf("WiFi connected: %s\n", WiFi.localIP().toString().c_str());
-
-            // Synchronise the clock for night-mode scheduling. SNTP syncs in the
-            // background; the TZ rule makes localtime() follow GMT/BST.
-            configTzTime(g_airport.tz, "pool.ntp.org", "time.nist.gov");
-            Log.println("NTP sync started (pool.ntp.org)");
-            // A one-tap update asked for before the restart (8.2): now, with
-            // the most memory the board will have. On success it restarts
-            // into the new firmware; otherwise it carries on starting up.
-            {
-                char tag[16];
-                if (Ota::takeBootRequest(tag, sizeof(tag))) Ota::installRelease(tag);
-            }
-
-            g_webConfig.setTodaySource([](String &out) { g_display.todayJson(out); });
-            g_webConfig.setTrafficSource([](String &out, bool withAirport) { g_display.trafficJson(out, withAirport); });
-            g_webConfig.begin(80);  // start HTTP config + log UI
-
-            // http://glideslope.local/ as well as the IP address.
-            if (MDNS.begin("glideslope"))
-            {
-                MDNS.addService("http", "tcp", 80);
-                Log.println("mDNS: http://glideslope.local/");
-            }
-
-            // Run the web server on a dedicated FreeRTOS task pinned to the
-            // application core (core 1, same as loop()).  Single-core scheduling
-            // means no true parallelism — no data-race risk — but the web task
-            // gets CPU during every blocking socket/HTTP operation in the main loop,
-            // keeping the UI responsive throughout the AeroAPI fetch cycle.
-            xTaskCreatePinnedToCore(
-                [](void *) {
-                    esp_task_wdt_add(nullptr);   // watched like the display task
-                    for (;;) { g_webConfig.loop(); esp_task_wdt_reset(); delay(5); }
-                },
-                "webcfg",
-                8192,       // stack: HTML send + ArduinoJson + log build
-                nullptr,
-                1,          // same priority as loop()
-                &g_webTask,
-                APP_CPU_NUM // core 1
-            );
-
+            startNetworkServices(true);
             g_display.displayMessage(String("WiFi OK ") + WiFi.localIP().toString());
             delay(1000);
             g_display.displayMessage("glideslope.local");
@@ -926,12 +887,68 @@ void setup()
     Notify::setFrame(&shownFrame());   // the panel goes with emergency, rare-spot and watchlist alerts
 }
 
+static bool g_netServicesStarted = false;
+
+// Start NTP, one-tap OTA check, WebConfig, mDNS, and the web server task once
+// Wi-Fi is up. Called from setup() on initial connect, or from ensureWiFi() if
+// the router came up later (e.g. after a power cut).
+static void startNetworkServices(bool fromSetup)
+{
+    if (g_netServicesStarted) return;
+    g_netServicesStarted = true;
+
+    // Synchronise the clock for night-mode scheduling. SNTP syncs in the
+    // background; the TZ rule makes localtime() follow GMT/BST.
+    configTzTime(g_airport.tz, "pool.ntp.org", "time.nist.gov");
+    Log.println("NTP sync started (pool.ntp.org)");
+
+    if (fromSetup)
+    {
+        // A one-tap update asked for before the restart (8.2): now, with
+        // the most memory the board will have. On success it restarts
+        // into the new firmware; otherwise it carries on starting up.
+        char tag[16];
+        if (Ota::takeBootRequest(tag, sizeof(tag))) Ota::installRelease(tag);
+    }
+
+    g_webConfig.setTodaySource([](String &out) { g_display.todayJson(out); });
+    g_webConfig.setTrafficSource([](String &out, bool withAirport) { g_display.trafficJson(out, withAirport); });
+    g_webConfig.begin(80);  // start HTTP config + log UI
+
+    // http://glideslope.local/ as well as the IP address.
+    if (MDNS.begin("glideslope"))
+    {
+        MDNS.addService("http", "tcp", 80);
+        Log.println("mDNS: http://glideslope.local/");
+    }
+
+    // Run the web server on a dedicated FreeRTOS task pinned to the
+    // application core (core 1, same as loop()).  Equal-priority tasks on
+    // core 1 are preemptively time-sliced and yield on I/O, so shared state
+    // (RuntimeConfig, LittleFS stores, Health, display) is explicitly locked.
+    xTaskCreatePinnedToCore(
+        [](void *) {
+            esp_task_wdt_add(nullptr);   // watched like the display task
+            for (;;) { g_webConfig.loop(); esp_task_wdt_reset(); delay(5); }
+        },
+        "webcfg",
+        8192,       // stack: HTML send + ArduinoJson + log build
+        nullptr,
+        1,          // same priority as loop()
+        &g_webTask,
+        APP_CPU_NUM // core 1
+    );
+}
+
 // Reconnect WiFi if the connection has dropped.
 // Returns true when connected (either was already up or just recovered).
 static bool ensureWiFi()
 {
     if (WiFi.status() == WL_CONNECTED)
+    {
+        startNetworkServices(false);
         return true;
+    }
 
     if (g_wifiSsid.length() == 0)
         return false;
@@ -949,6 +966,7 @@ static bool ensureWiFi()
     if (WiFi.status() == WL_CONNECTED)
     {
         Log.printf("WiFi reconnected: %s\n", WiFi.localIP().toString().c_str());
+        startNetworkServices(false);
         g_display.displayMessage("WiFi OK");
         delay(1000);
         return true;
@@ -992,18 +1010,27 @@ void loop()
 
     // adsb.lol resting after a refusal: wait it out (the display dead-reckons)
     // rather than switch to adsb.fi and its 65 KB TLS handshake.
+    // Track an explicit deadline instead of pushing g_lastFetchMs into the future
+    // (which wrapped now - g_lastFetchMs unsigned and fired immediately).
+    static unsigned long g_holdUntilMs = 0;
     if (onFeeds && now - g_lastFetchMs >= intervalMs && g_config.use_community_feeds)
     {
         const unsigned long hold = g_feeds.holdOffMs();
-        if (hold) g_lastFetchMs = now - intervalMs + min(hold, 30000UL);
+        if (hold)
+        {
+            const unsigned long until = now + min(hold, 30000UL);
+            g_holdUntilMs = until ? until : 1UL;
+        }
     }
+    const bool holdingOff = g_holdUntilMs && (long)(now - g_holdUntilMs) < 0;
+    if (g_holdUntilMs && !holdingOff) g_holdUntilMs = 0;
 
     if (g_display.showcaseRunning())
     {
         // The showcase owns the panel (and may be recorded): no fetches, no
         // web pauses, no real flights cutting in.
     }
-    else if (now - g_lastFetchMs >= intervalMs)
+    else if (!holdingOff && now - g_lastFetchMs >= intervalMs)
     {
         g_lastFetchMs = now;
 
@@ -1062,9 +1089,8 @@ void loop()
         // either, restart.
         {
             static int failStreak = 0;
-            // A fetch skipped for lack of heap (tlsAffordable) is not a dead link.
-            // (The adsb.lol connection holds ~40 KB, so "short" is well below that.)
-            const bool memoryShort = ESP.getFreeHeap() < 26000;
+            // A fetch skipped for lack of heap or fragmentation (tlsAffordable) is not a dead link.
+            const bool memoryShort = g_feedDeferredSinceMs != 0 || ESP.getFreeHeap() < 26000;
             if (g_fetcher->lastFetchOk()) failStreak = 0;
             else if (!memoryShort)        ++failStreak;
             if (failStreak == 6 || failStreak == 12)
@@ -1112,7 +1138,7 @@ void loop()
         g_display.displayFlights(g_flights);   // queues new contacts, refreshes telemetry
         g_display.updateTraffic(trafficFromStates(g_states));   // everything in range, for the map
         heapCheckpoint("fetch cycle");
-        checkSquawks(g_states);
+        if (!(onFeeds && g_feeds.carriedForward())) checkSquawks(g_states);
         spotterCheck(g_states, g_flights);
         g_display.noteTraffic(g_states);
         {

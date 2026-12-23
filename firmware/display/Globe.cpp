@@ -165,9 +165,10 @@ void Globe::render(FrameCanvas &c, const Route &r, uint32_t shownMs, time_t now)
             const float z = sqrtf(1 - r2);
             const V3 p{ z * v.c.x + x * v.e.x + y * v.n.x, z * v.c.y + x * v.e.y + y * v.n.y,
                         z * v.c.z + x * v.e.z + y * v.n.z };
-            const float lat = asinf(p.z > 1 ? 1 : p.z) / kDeg, lon = atan2f(p.y, p.x) / kDeg;
+            const float lat = asinf(fmaxf(-1.0f, fminf(1.0f, p.z))) / kDeg, lon = atan2f(p.y, p.x) / kDeg;
+            const bool isLand = LandMask::isLand(lat, lon);
             Rgb col;
-            if (LandMask::isLand(lat, lon))
+            if (isLand)
             {
                 const float al = fabsf(lat);
                 col = al > 66 ? Rgb{170, 180, 190} : mix(Rgb{52, 120, 62}, Rgb{150, 140, 90}, (al - 20) / 60);
@@ -181,8 +182,7 @@ void Globe::render(FrameCanvas &c, const Route &r, uint32_t shownMs, time_t now)
                 // night of its own: deep blue sea, dark land, and a warm glow
                 // along the line between them.
                 const float day = dot(p, sun);
-                const bool land = col.g > col.b;
-                const Rgb night = land ? Rgb{34, 44, 46} : Rgb{6, 16, 44};
+                const Rgb night = isLand ? Rgb{34, 44, 46} : Rgb{6, 16, 44};
                 const float t = day > 0.08f ? 0.0f : (day < -0.08f ? 1.0f : (0.08f - day) / 0.16f);
                 col = mix(col, night, t);
                 const float dusk = 1.0f - fminf(1.0f, fabsf(day) / 0.06f);   // the terminator

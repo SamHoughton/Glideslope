@@ -19,8 +19,9 @@ namespace { int8_t s_have = -1; }   // whether the list exists (-1: not looked y
 bool Liveries::find(const char *reg, char *name, size_t len)
 {
     if (!reg || !reg[0]) return false;
+    Storage::Lock lk;
     // Asked for every new aircraft: no list, no file opened (9.0.2).
-    if (s_have < 0) s_have = LittleFS.exists(kPath) ? 1 : 0;
+    if (s_have < 0) s_have = Storage::exists(kPath) ? 1 : 0;
     if (!s_have) return false;
     char want[12];
     key(reg, want, sizeof(want));
@@ -58,6 +59,7 @@ bool Liveries::find(const char *reg, char *name, size_t len)
 
 void Liveries::read(String &out)
 {
+    Storage::Lock lk;
     out = "";
     File f = LittleFS.open(kPath, "r");
     if (!f) return;
@@ -69,11 +71,18 @@ void Liveries::read(String &out)
 bool Liveries::write(const String &text)
 {
     if (text.length() > kMaxBytes) return false;
+    Storage::Lock lk;
     if (!Storage::mayWrite(text.length(), "the liveries list", Storage::Asked)) return false;
-    File f = LittleFS.open(kPath, "w");
+    const char *tmp = "/liveries.tmp";
+    File f = LittleFS.open(tmp, "w");
     if (!f) return false;
-    const size_t n = f.print(text);
+    const size_t n = f.write((const uint8_t *)text.c_str(), text.length());
     f.close();
+    if (n != text.length() || !LittleFS.rename(tmp, kPath))
+    {
+        LittleFS.remove(tmp);
+        return false;
+    }
     s_have = text.length() ? 1 : 0;
-    return n == text.length();
+    return true;
 }

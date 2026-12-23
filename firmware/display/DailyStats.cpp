@@ -1,5 +1,6 @@
 #include "display/DailyStats.h"
 #include "display/ApproachModel.h"
+#include "config/Airport.h"
 #include "config/AirlineCodes.h"
 #include "utils/TelnetLogger.h"
 #include "utils/Logbook.h"
@@ -12,7 +13,10 @@ namespace
     constexpr const char *kPath = "/stats.bin";
     constexpr uint32_t    kMagic = 0x32535347;   // "GSS2" (9.1.3: the seen table as fingerprints)
     constexpr uint32_t    kMagicV1 = 0x31535347; // "GSS1": whole hashes, 1,536 of them
-    constexpr uint32_t    kExtraMagic = 0x37535347;   // "GSS7": the 7.1 additions follow
+    constexpr uint32_t    kExtraMagic = 0x37535347;   // "GSS7": the 7.1 additions (4 runways)
+    constexpr uint32_t    kExtraMagicV2 = 0x38535347; // "GSS8": 8 runways + _windiest
+
+    bool isLeapYear(int y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); }
 
     bool localNow(struct tm &lt)
     {
@@ -62,8 +66,9 @@ void DailyStats::rollDay()
         Log.printf("Stats: new day (yesterday %u arrivals, %u departures)\n", _arrivals, _departures);
     // Yesterday only if the counts are from the day before (not a board
     // switched off for a week).
+    const int lastDayOfPrevYear = isLeapYear(_year + 1900) ? 365 : 364;
     const bool consecutive = _day >= 0 && ((lt.tm_year == _year && lt.tm_yday == _day + 1) ||
-                                           (lt.tm_year == _year + 1 && lt.tm_yday == 0 && _day >= 364));
+                                           (lt.tm_year == _year + 1 && lt.tm_yday == 0 && _day == lastDayOfPrevYear));
     _hasYesterday = consecutive;
     for (int h = 0; h < 24; ++h) _yHour[h] = consecutive ? _arrHour[h] + _depHour[h] : 0;
     if (_day >= 0 && (_arrivals || _departures)) makeDayRecord();   // for the logbook, before it goes
@@ -98,11 +103,11 @@ void DailyStats::noteArrival(const StateVector &s, const char *runway)
     {
         int i = 0;
         while (i < _nRwy && strncmp(_rwy[i].name, runway, 3) != 0) ++i;
-        if (i == _nRwy && _nRwy < 4) { strlcpy(_rwy[i].name, runway, sizeof(_rwy[i].name)); _rwy[i].n = 0; ++_nRwy; }
+        if (i == _nRwy && _nRwy < kMaxRwy) { strlcpy(_rwy[i].name, runway, sizeof(_rwy[i].name)); _rwy[i].n = 0; ++_nRwy; }
         if (i < _nRwy) ++_rwy[i].n;
     }
     if (now < 1600000000) return;
-    if (_lastArr)
+    if (_lastArr && (uint32_t)now >= _lastArr)
     {
         const uint32_t gap = (uint32_t)now - _lastArr;
         // Under a minute is two aircraft bunching as they join final (they are
@@ -136,7 +141,7 @@ int DailyStats::recentGapSec() const
     if (_nRecent < 3) return 0;
     // Recent only: nothing if the last arrival was a while ago.
     const time_t now = time(nullptr);
-    if (now > 1600000000 && _lastArr && (uint32_t)now - _lastArr > 900) return 0;
+    if (now > 1600000000 && _lastArr && (uint32_t)now >= _lastArr && (uint32_t)now - _lastArr > 900) return 0;
     uint32_t sum = 0;
     for (int i = 0; i < _nRecent; ++i) sum += _recent[i];
     return (int)(sum / _nRecent);
@@ -144,8 +149,9 @@ int DailyStats::recentGapSec() const
 
 int DailyStats::runways(RunwayCount *out, int cap) const
 {
+    if (!out || cap <= 0) return 0;
     int n = 0;
-    for (int i = 0; i < _nRwy && i < 4; ++i)
+    for (int i = 0; i < _nRwy && i < kMaxRwy; ++i)
     {
         int j = n < cap ? n : cap - 1;
         if (n == cap && _rwy[i].n <= out[cap - 1].n) continue;
@@ -222,22 +228,24 @@ void DailyStats::noteSpot(SpotKind kind, const char *ident, const char *what)
 bool DailyStats::wasSeen(uint32_t h) const
 {
     const uint16_t p = seenPrint(h);
-    for (size_t i = h % kSeenSlots;; i = (i + 1) % kSeenSlots)
+    for (size_t step = 0, i = h % kSeenSlots; step < kSeenSlots; ++step, i = (i + 1) % kSeenSlots)
     {
         if (_seen[i] == p) return true;
         if (_seen[i] == 0) return false;
     }
+    return false;
 }
 
 bool DailyStats::markSeen(uint32_t h)
 {
     if (_seenCount >= kSeenSlots * 3 / 4) return false;   // full for today: stop counting
     const uint16_t p = seenPrint(h);
-    for (size_t i = h % kSeenSlots;; i = (i + 1) % kSeenSlots)
+    for (size_t step = 0, i = h % kSeenSlots; step < kSeenSlots; ++step, i = (i + 1) % kSeenSlots)
     {
         if (_seen[i] == p) return false;
         if (_seen[i] == 0) { _seen[i] = p; ++_seenCount; return true; }
     }
+    return false;
 }
 
 void DailyStats::noteTraffic(const std::vector<StateVector> &states)
@@ -252,7 +260,7 @@ void DailyStats::noteTraffic(const std::vector<StateVector> &states)
         f.baro_altitude = isnan(s.baro_altitude) ? NAN : s.baro_altitude * 3.28084;
         f.velocity      = isnan(s.velocity) ? NAN : s.velocity * 1.94384;
         f.vertical_rate = isnan(s.vertical_rate) ? NAN : s.vertical_rate * 196.85;
-        if (isnan(f.baro_altitude) || f.baro_altitude > 5000) continue;
+        if (isnan(f.baro_altitude) || f.baro_altitude - g_airport.elevFt > 5000) continue;
 
         const ApproachStatus st = ApproachModel::evaluate(f);
         const bool onFinal = (st.phase == ApproachStatus::Approach || st.phase == ApproachStatus::Landing) &&
@@ -333,6 +341,7 @@ namespace
     // Insert (code, n) into out[0..len) kept in descending order of n.
     void insertTop(DailyStats::Top *out, int &len, int cap, const char *code, size_t codeLen, int n)
     {
+        if (!out || cap <= 0) return;
         int i = len < cap ? len : cap - 1;
         if (len == cap && n <= out[cap - 1].n) return;
         while (i > 0 && out[i - 1].n < n) { out[i] = out[i - 1]; --i; }
@@ -421,8 +430,8 @@ void DailyStats::serialise(std::vector<uint8_t> &v)
     // Yesterday (added in 4.0: older files simply end before it).
     put(v, (uint8_t)(_hasYesterday ? 1 : 0));
     for (uint16_t n : _yHour) put(v, n);
-    // The rhythm and the spotter log (added in 7.1).
-    put(v, kExtraMagic);
+    // The rhythm and the spotter log (GSS8: 8 runways + _windiest).
+    put(v, kExtraMagicV2);
     put(v, _lastArr); put(v, _gapSum); put(v, _gapN); put(v, _tightSec); put(v, _tightMin);
     v.insert(v.end(), _tightId, _tightId + sizeof(_tightId));
     for (uint16_t g : _recent) put(v, g);
@@ -430,23 +439,26 @@ void DailyStats::serialise(std::vector<uint8_t> &v)
     v.insert(v.end(), (const uint8_t *)_rwy, (const uint8_t *)_rwy + sizeof(_rwy));
     v.insert(v.end(), (const uint8_t *)_spots, (const uint8_t *)_spots + sizeof(_spots));
     put(v, _nSpots); put(v, _spotHead); put(v, _spotsToday);
+    put(v, _windiest);
     _dirty = false;
 }
 
 bool DailyStats::writeFile(const std::vector<uint8_t> &data)
 {
+    Storage::Lock lk;
     if (!Storage::mayWrite(data.size(), "today's tally")) return false;
     File f = LittleFS.open("/stats.tmp", "w");
     if (!f) return false;
     const bool ok = f.write(data.data(), data.size()) == data.size();
     f.close();
     if (!ok) { LittleFS.remove("/stats.tmp"); return false; }
-    LittleFS.remove(kPath);
-    return LittleFS.rename("/stats.tmp", kPath);
+    if (!LittleFS.rename("/stats.tmp", kPath)) { LittleFS.remove("/stats.tmp"); return false; }
+    return true;
 }
 
 void DailyStats::load()
 {
+    Storage::Lock lk;
     File f = LittleFS.open(kPath, "r");
     if (!f) return;
     uint32_t magic = 0;
@@ -470,7 +482,18 @@ void DailyStats::load()
         }
     }
     else
+    {
         ok = ok && f.read((uint8_t *)_seen, sizeof(_seen)) == sizeof(_seen);
+        if (ok)
+        {
+            // Recompute _seenCount from the loaded table so a corrupted file
+            // with no empty slots cannot hang linear probing.
+            uint16_t nonZero = 0;
+            for (size_t i = 0; i < kSeenSlots; ++i) nonZero += (_seen[i] != 0);
+            if (nonZero >= kSeenSlots) ok = false;
+            else _seenCount = nonZero;
+        }
+    }
     uint8_t n = 0;
     ok = ok && get(f, n);
     for (int i = 0; ok && i < n; ++i)
@@ -501,20 +524,24 @@ void DailyStats::load()
             memcpy(_yHour, hours, sizeof(_yHour));
         }
         uint32_t m2 = 0;
-        if (yok && get(f, m2) && m2 == kExtraMagic)
+        if (yok && get(f, m2) && (m2 == kExtraMagic || m2 == kExtraMagicV2))
         {
+            const int diskRwy = (m2 == kExtraMagicV2) ? kMaxRwy : 4;
+            memset(_rwy, 0, sizeof(_rwy));
             bool e = get(f, _lastArr) && get(f, _gapSum) && get(f, _gapN) && get(f, _tightSec) && get(f, _tightMin) &&
                      f.read((uint8_t *)_tightId, sizeof(_tightId)) == sizeof(_tightId);
             for (uint16_t &g : _recent) e = e && get(f, g);
             e = e && get(f, _nRecent) && get(f, _nRwy) &&
-                f.read((uint8_t *)_rwy, sizeof(_rwy)) == sizeof(_rwy) &&
+                f.read((uint8_t *)_rwy, sizeof(RunwayCount) * diskRwy) == sizeof(RunwayCount) * diskRwy &&
                 f.read((uint8_t *)_spots, sizeof(_spots)) == sizeof(_spots) &&
                 get(f, _nSpots) && get(f, _spotHead) && get(f, _spotsToday);
+            if (m2 == kExtraMagicV2) e = e && get(f, _windiest);
             _tightId[sizeof(_tightId) - 1] = '\0';
-            if (!e || _nRwy > 4 || _nSpots > kMaxSpots || _spotHead >= kMaxSpots || _nRecent > 8)
+            for (RunwayCount &r : _rwy) r.name[sizeof(r.name) - 1] = '\0';
+            if (!e || _nRwy > diskRwy || _nSpots > kMaxSpots || _spotHead >= kMaxSpots || _nRecent > 8)
             {
                 _lastArr = 0; _gapSum = 0; _gapN = 0; _tightSec = 0; _nRecent = 0; _nRwy = 0;
-                _nSpots = 0; _spotHead = 0; _spotsToday = 0; _tightId[0] = '\0';
+                _nSpots = 0; _spotHead = 0; _spotsToday = 0; _tightId[0] = '\0'; _windiest = 0;
             }
             if (_tightSec && _tightSec < 60) { _tightSec = 0; _tightId[0] = 0; }   // saved before 7.1.0's one-minute floor
             for (Spot &sp : _spots) { sp.ident[sizeof(sp.ident) - 1] = '\0'; sp.what[sizeof(sp.what) - 1] = '\0'; }
@@ -560,24 +587,31 @@ void DailyStats::watchGoArounds(const StateVector &s, const ApproachStatus &st, 
     }
     if (onFinal)
     {
-        // On final: remember it (the slot it had, else the stalest).
+        // On final: remember it (the slot it had, else an empty or stalest slot).
         if (!slot)
         {
-            slot = &_watch[0];
-            for (FinalWatch &w : _watch) if (now - w.finalMs > now - slot->finalMs) slot = &w;
+            FinalWatch *empty = nullptr, *stalest = &_watch[0];
+            for (FinalWatch &w : _watch)
+            {
+                if (!w.id && !empty) empty = &w;
+                if (w.id && (!stalest->id || now - w.finalMs > now - stalest->finalMs)) stalest = &w;
+            }
+            slot = empty ? empty : stalest;
             slot->id = id;
             slot->done = false;
+            slot->altFt = isnan(alt) ? 32767 : (int16_t)alt;
         }
         slot->finalMs = now;
-        slot->altFt = isnan(alt) ? 0 : (int16_t)alt;
+        if (!isnan(alt)) slot->altFt = (int16_t)alt;
         strlcpy(slot->rwy, st.runway, sizeof(slot->rwy));
         return;
     }
     if (!slot || now - slot->finalMs > 180000) return;
-    // Off final within three minutes, below 5,000 ft, climbing hard and
+    // Off final within three minutes, below 5,000 ft AGL, climbing hard and
     // higher than when it was last on final: it has gone around.
     const float vr = isnan(s.vertical_rate) ? NAN : (float)(s.vertical_rate * 196.85);
-    if (!isnan(vr) && vr > 500 && !isnan(alt) && alt < 5000 && alt > slot->altFt + 100)
+    if (!isnan(vr) && vr > 500 && !isnan(alt) && alt - g_airport.elevFt < 5000 &&
+        slot->altFt < 32000 && alt > slot->altFt + 100)
     {
         String cs = s.callsign;
         cs.trim();
@@ -617,14 +651,17 @@ void DailyStats::dropRepeatGoArounds()
     {
         if (_spots[i].kind != GoAround) continue;
         for (int j = i + 1; j < _nSpots; ++j)
-            if (_spots[j].kind == GoAround && strncmp(_spots[j].ident, _spots[i].ident, sizeof(_spots[i].ident)) == 0 &&
-                _spots[i].minute - _spots[j].minute < 10)
+            if (_spots[j].kind == GoAround && strncmp(_spots[j].ident, _spots[i].ident, sizeof(_spots[i].ident)) == 0)
             {
-                memmove(&_spots[i], &_spots[i + 1], (size_t)(_nSpots - 1 - i) * sizeof(Spot));
-                --_nSpots;
-                --i;
-                _dirty = true;
-                break;
+                const int diff = (int)_spots[i].minute - (int)_spots[j].minute;
+                if (diff >= 0 && diff < 10)
+                {
+                    memmove(&_spots[i], &_spots[i + 1], (size_t)(_nSpots - 1 - i) * sizeof(Spot));
+                    --_nSpots;
+                    --i;
+                    _dirty = true;
+                    break;
+                }
             }
     }
 }

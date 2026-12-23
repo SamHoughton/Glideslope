@@ -43,8 +43,11 @@ int sunday(int y, int m, int n)
     return last - wd;
 }
 
-// Unix time of hh:00 UTC on that day.
-time_t utcAt(int y, int m, int d, int hh) { return (time_t)(daysFromCivil(y, m, d) * 86400L + hh * 3600L); }
+// Unix time of (hh:00 UTC + minOffset minutes) on that day (64-bit safe past 2038).
+time_t utcAtMin(int y, int m, int d, int minOfDay)
+{
+    return (time_t)((int64_t)daysFromCivil(y, m, d) * 86400LL + (int64_t)minOfDay * 60LL);
+}
 
 // Codes compare as fixed-width, case-insensitive (the table is upper case).
 int cmp(const char *key, const char *code, int n)
@@ -113,25 +116,24 @@ int utcOffsetMinutes(const Place &p, time_t t)
     const int std = ((int)AirportTz::kOffset[p.index] - 64) * 15;
     const char region = AirportTz::kRegion[p.index];
     if (region == 'N' || t < 1600000000) return std;
-    const int y = (int)(1970 + (t / 86400L) / 365.2425);   // close enough: the boundaries are months away
-    const int sh = std / 60;                               // standard hours, for "02:00 local"
+    const int y = (int)(1970 + ((int64_t)t / 86400LL) / 365.2425);   // close enough: the boundaries are months away
     bool dst = false;
     switch (region)
     {
         case 'E':   // last Sunday of March to last Sunday of October, 01:00 UTC
-            dst = t >= utcAt(y, 3, sunday(y, 3, -1), 1) && t < utcAt(y, 10, sunday(y, 10, -1), 1);
+            dst = t >= utcAtMin(y, 3, sunday(y, 3, -1), 60) && t < utcAtMin(y, 10, sunday(y, 10, -1), 60);
             break;
         case 'A':   // second Sunday of March to first Sunday of November, 02:00 local
-            dst = t >= utcAt(y, 3, sunday(y, 3, 2), 2 - sh) && t < utcAt(y, 11, sunday(y, 11, 1), 1 - sh);
+            dst = t >= utcAtMin(y, 3, sunday(y, 3, 2), 120 - std) && t < utcAtMin(y, 11, sunday(y, 11, 1), 60 - std);
             break;
-        case 'O':   // southern: first Sunday of October to first Sunday of April
-            dst = t >= utcAt(y, 10, sunday(y, 10, 1), 2 - sh) || t < utcAt(y, 4, sunday(y, 4, 1), 2 - sh);
+        case 'O':   // southern: first Sunday of October to first Sunday of April, 02:00 local
+            dst = t >= utcAtMin(y, 10, sunday(y, 10, 1), 120 - std) || t < utcAtMin(y, 4, sunday(y, 4, 1), 120 - std);
             break;
-        case 'Z':   // last Sunday of September to first Sunday of April
-            dst = t >= utcAt(y, 9, sunday(y, 9, -1), 2 - sh) || t < utcAt(y, 4, sunday(y, 4, 1), 2 - sh);
+        case 'Z':   // last Sunday of September to first Sunday of April, 02:00 local
+            dst = t >= utcAtMin(y, 9, sunday(y, 9, -1), 120 - std) || t < utcAtMin(y, 4, sunday(y, 4, 1), 120 - std);
             break;
-        case 'S':   // Chile and Paraguay: early September to early April
-            dst = t >= utcAt(y, 9, sunday(y, 9, 1), 4 - sh) || t < utcAt(y, 4, sunday(y, 4, 1), 3 - sh);
+        case 'S':   // Chile and Paraguay: early September to early April, 00:00 local
+            dst = t >= utcAtMin(y, 9, sunday(y, 9, 1), -std) || t < utcAtMin(y, 4, sunday(y, 4, 1), -60 - std);
             break;
     }
     return std + (dst ? 60 : 0);
@@ -143,7 +145,7 @@ bool shortCity(const char *code, size_t maxChars, char *out, size_t len)
     if (!c || !len) return false;
     size_t n = 0;
     if (strlen(c) <= maxChars)
-        n = snprintf(out, len, "%s", c);
+        snprintf(out, len, "%s", c);
     else
     {
         for (const char *p = c; *p && n + 1 < len && n < maxChars; ++p)
@@ -152,10 +154,11 @@ bool shortCity(const char *code, size_t maxChars, char *out, size_t len)
         // Spaces dropped only when that makes it fit; otherwise cut as is.
         size_t letters = 0;
         for (const char *p = c; *p; ++p) letters += *p != ' ';
-        if (letters > maxChars) n = snprintf(out, len, "%.*s", (int)maxChars, c);
+        if (letters > maxChars) snprintf(out, len, "%.*s", (int)maxChars, c);
     }
+    n = strlen(out);
     while (n && out[n - 1] == ' ') out[--n] = '\0';
-    return true;
+    return n > 0;
 }
 
 bool icaoToIata(const char *icao, char outIata[4])
@@ -171,6 +174,7 @@ int Airports::count() { return AirportDb::kCount; }
 
 void Airports::position(int i, float &lat, float &lon)
 {
+    if ((unsigned)i >= AirportDb::kCount) { lat = lon = 0.0f; return; }
     const AirportDb::Entry &e = AirportDb::kTable[i];
     lat = e.lat100 / 100.0f;
     lon = e.lon100 / 100.0f;

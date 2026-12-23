@@ -192,6 +192,7 @@ static const uint8_t kBits[180 * 45] PROGMEM = {
 // True when the 1-degree cell holding (lat, lon) is land.
 inline bool isLand(float lat, float lon)
 {
+    if (isnan(lat) || isnan(lon)) return false;
     int y = (int)floorf(lat + 90.0f), x = (int)floorf(lon + 180.0f);
     if (y < 0) y = 0; else if (y > 179) y = 179;
     x %= 360; if (x < 0) x += 360;

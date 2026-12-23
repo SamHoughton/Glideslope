@@ -168,11 +168,10 @@ Sky::Look Sky::preview(const char *name)
     if (strstr(name, "snow"))  { l.precip = Snow;    l.cloud = 3; l.frost = true; }
     if (strstr(name, "frost"))     l.frost = true;
     if (strstr(name, "windy"))     { l.windDir = 220; l.windKt = 22; l.gustKt = 34; }   // a gusty south-westerly
-    if (strstr(name, "storm"))     { l.windDir = 250; l.windKt = 26; l.gustKt = 41; }
+    if (strstr(name, "storm"))     { l.windDir = 250; l.windKt = 26; l.gustKt = 41; l.precip = Thunder; l.cloud = 3; }
     if (strstr(name, "christmas")) l.season = Look::Christmas;
     if (strstr(name, "fireworks")) l.season = Look::Fireworks;
     if (strstr(name, "halloween")) l.season = Look::Halloween;
-    if (strstr(name, "storm")) { l.precip = Thunder; l.cloud = 3; }
     if (strstr(name, "fog"))   l.fog = true;
     finish(l);
     return l;
@@ -180,7 +179,7 @@ Sky::Look Sky::preview(const char *name)
 
 void Sky::drawSky(FrameCanvas &c, const Look &l, uint32_t tMs, int horizonY)
 {
-    if (!l.known) return;
+    if (!l.known || horizonY < 2) return;
     // Thunder: the whole sky lights up now and then.
     float flash = 0;
     if (l.precip == Thunder)
@@ -206,12 +205,13 @@ void Sky::drawSky(FrameCanvas &c, const Look &l, uint32_t tMs, int horizonY)
 
     // Stars, twinkling, fading out through twilight and behind cloud.
     const float stars = clamp01((-l.sunElev - 6.0f) / 6.0f) * (l.cloud == 3 ? 0.0f : l.cloud == 2 ? 0.35f : 1.0f);
-    if (stars > 0.02f && flash == 0)
+    if (stars > 0.02f && flash == 0 && horizonY >= 3)
         for (int i = 0; i < 34; ++i)
         {
             const uint32_t h = hash(i * 7919 + 17);
             const int x = h % FrameCanvas::W, y = (h >> 8) % (horizonY * 2 / 3);
-            const float tw = 0.55f + 0.45f * sinf(tMs / (300.0f + (h >> 20) % 400) + i);
+            const uint32_t period = 300 + (h >> 20) % 400;
+            const float tw = 0.55f + 0.45f * sinf((tMs % (period * 6283u / 1000u)) / (float)period + i);
             blend(c, x, y, Rgb{220, 225, 255}, stars * tw * (0.5f + ((h >> 16) % 50) / 100.0f));
         }
 
@@ -265,6 +265,7 @@ float Sky::moonPhase(time_t t)
 
 void Sky::drawMoon(FrameCanvas &c, int cx, int cy, float r, float phase, Rgb lit, float k)
 {
+    if (r <= 0.0f) return;
     // Lit where a pixel lies on the sunlit side of the terminator (an
     // ellipse whose width follows the phase); waxing lights the right.
     const float ct = cosf(phase * 2 * (float)M_PI);

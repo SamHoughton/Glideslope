@@ -9,9 +9,26 @@ the pages on final. Part of NeoMatrixDisplay (see NeoMatrixDisplay.cpp).
 #include "display/LineupScreen.h"
 #include "display/NightWatch.h"
 
+namespace
+{
+    bool readSkyPreview(unsigned long now, char *out, size_t len)
+    {
+        bool active = false;
+        portENTER_CRITICAL(&s_ipcMux);
+        if (s_skyPreviewUntil)
+        {
+            if ((long)(now - s_skyPreviewUntil) >= 0) s_skyPreviewUntil = 0;
+            else { active = true; strlcpy(out, s_skyPreview, len); }
+        }
+        portEXIT_CRITICAL(&s_ipcMux);
+        if (!active && len) out[0] = '\0';
+        return active;
+    }
+}
+
 bool NeoMatrixDisplay::departuresPage() const
 {
-    return (g_config.screens & 32) && _departureCount > 0;
+    return (_cfg.screens & 32) && _departureCount > 0;
 }
 
 // One frame: housekeeping, then whatever has the panel (alerts, previews,
@@ -20,19 +37,24 @@ bool NeoMatrixDisplay::departuresPage() const
 // comes before the rhythm every frame, so nothing there can hold it up.
 uint32_t NeoMatrixDisplay::renderFrame(unsigned long now)
 {
+    syncConfig();
     applyPanelSettings();
     if (!_skyMs || now - _skyMs > 30000)
     {
         _sky = Sky::at(_metar, time(nullptr));
-        _skyMs = now;
+        _skyMs = now ? now : 1UL;
     }
+    bool skyDemo = false;
+    portENTER_CRITICAL(&s_ipcMux);
     if (s_skyPreviewUntil && (long)(now - s_skyPreviewUntil) >= 0) s_skyPreviewUntil = 0;
-    if (s_skyDemo)
+    if (s_demoUntil && (long)(now - s_demoUntil) >= 0) s_demoUntil = 0;
+    if (s_skyDemo) { s_skyDemo = false; skyDemo = true; }
+    portEXIT_CRITICAL(&s_ipcMux);
+    if (skyDemo)
     {
         // Replay the card's landing in the previewed sky, or the showcase if no card.
-        s_skyDemo = false;
         if (_hasCurrent && !_inTransition && !_landingActive) requestLandingReplay();
-        else                                                  s_showcaseRequest = true;
+        else { portENTER_CRITICAL(&s_ipcMux); s_showcaseRequest = true; portEXIT_CRITICAL(&s_ipcMux); }
     }
     pollButton(now);
 
@@ -57,14 +79,15 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
     }
     _captionUntilMs = 0;
 
-    if (renderSpriteGallery())
+    if (renderSpriteGallery(now))
         { wait = kCardFrameMs; return true; }
 
-    if (s_splashRequestMs)
-    {
-        s_splashUntil     = now + s_splashRequestMs;
-        s_splashRequestMs = 0;
-    }
+    uint32_t splashReq = 0;
+    portENTER_CRITICAL(&s_ipcMux);
+    splashReq = s_splashRequestMs;
+    s_splashRequestMs = 0;
+    portEXIT_CRITICAL(&s_ipcMux);
+    if (splashReq) s_splashUntil = nonZeroDeadline(now, splashReq);
     if (s_splashUntil && (long)(now - s_splashUntil) < 0)
     {
         BootSplash::render(g_workFrame, now, _runwayInUse);
@@ -73,11 +96,22 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
     }
     s_splashUntil = 0;
 
+    bool hasPanelMsg = false;
+    char panelMsg[sizeof(s_panelMsg)];
+    uint32_t panelMsgMs = 0;
+    portENTER_CRITICAL(&s_ipcMux);
     if (s_panelMsgPending)
     {
         s_panelMsgPending = false;
-        _message        = s_panelMsg;
-        _messageUntilMs = now + s_panelMsgMs;
+        hasPanelMsg = true;
+        strlcpy(panelMsg, s_panelMsg, sizeof(panelMsg));
+        panelMsgMs = s_panelMsgMs;
+    }
+    portEXIT_CRITICAL(&s_ipcMux);
+    if (hasPanelMsg)
+    {
+        _message        = panelMsg;
+        _messageUntilMs = nonZeroDeadline(now, panelMsgMs);
     }
     if (_messageUntilMs && (long)(now - _messageUntilMs) < 0)
     {
@@ -86,9 +120,12 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
     }
     _messageUntilMs = 0;
 
-    if (s_showcaseRequest)
+    bool showcaseReq = false;
+    portENTER_CRITICAL(&s_ipcMux);
+    if (s_showcaseRequest) { s_showcaseRequest = false; showcaseReq = true; }
+    portEXIT_CRITICAL(&s_ipcMux);
+    if (showcaseReq)
     {
-        s_showcaseRequest = false;
         startShowcase(now);
         { wait = 0; return true; }
     }
@@ -149,8 +186,8 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
             char wind[28] = "";
             {
                 // Blowing hard across its runway: say so (9.1).
-                const int deg = atoi(_gaRwy) * 10;
-                if (deg && _metar.valid && _metar.windDir >= 0)
+                const int deg = runwayCourseDeg(_gaRwy);
+                if (deg >= 0 && _metar.valid && _metar.windDir >= 0)
                 {
                     Metar g = _metar;
                     if (g.gustKt) g.windKt = g.gustKt;
@@ -166,6 +203,7 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
         _gaActive = false;
         g_oldFrame.copyFrom(g_shownFrame);
         _ambientSinceMs = now;
+        _ambientFading = true;
     }
 
     // Night watch: through the night hours just the quiet view (emergencies
@@ -242,6 +280,7 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
         _newsActive = false;
         g_oldFrame.copyFrom(g_shownFrame);
         _ambientSinceMs = now;
+        _ambientFading = true;
     }
 
     // The landing direction has changed: announce it once.
@@ -273,12 +312,12 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
         OverheadScene::Info d;
         strlcpy(d.ident, "EK2", sizeof(d.ident));
         strlcpy(d.type, "A380", sizeof(d.type));
-        strlcpy(d.where, g_config.route_cities ? "To Dubai" : "To DXB", sizeof(d.where));
+        strlcpy(d.where, _cfg.route_cities ? "To Dubai" : "To DXB", sizeof(d.where));
         d.altFt = 36000;
         d.kind = AircraftSprites::A380;
         d.livery = AircraftSprites::Livery(Rgb{200, 30, 40});
         d.accent = Rgb{230, 50, 60};
-        d.rightward = FlyAcross::pathFor(90, 0, g_config.screen_facing).rightward;
+        d.rightward = FlyAcross::pathFor(90, 0, _cfg.screen_facing).rightward;
         _spot = d;
         _spotPending = true;
     }
@@ -293,13 +332,16 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
         const uint32_t t = now - _spotStartMs;
         if (t < OverheadScene::DURATION_MS)
         {
-            OverheadScene::render(g_workFrame, _spot, t, s_skyPreviewUntil ? Sky::preview(s_skyPreview) : _sky);
+            char skyLook[24];
+            const bool skyPrev = readSkyPreview(now, skyLook, sizeof(skyLook));
+            OverheadScene::render(g_workFrame, _spot, t, skyPrev ? Sky::preview(skyLook) : _sky);
             present();
             { wait = kAnimFrameMs; return true; }
         }
         _spotActive = false;
         g_oldFrame.copyFrom(g_shownFrame);   // fade back into whatever comes next
         _ambientSinceMs = now;
+        _ambientFading = true;
     }
 
     // Web demo: the rare-spot flourish, then a fly-across onto the current card.
@@ -312,7 +354,7 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
         _flourishStartMs = now;
         _inTransition    = true;
         _path = FlyAcross::pathFor(_current.flight.heading, _current.flight.vertical_rate,
-                                   g_config.screen_facing);
+                                   _cfg.screen_facing);
     }
     s_rareDemo = false;
 
@@ -324,7 +366,7 @@ bool NeoMatrixDisplay::renderOverlays(unsigned long now, uint32_t &wait)
         _inTransition = true;
         _transStartMs = now;
         _path = FlyAcross::pathFor(_current.flight.heading, _current.flight.vertical_rate,
-                                   g_config.screen_facing);
+                                   _cfg.screen_facing);
         if (req == 2) _path.rightward = true;
         if (req == 3) _path.rightward = false;
     }
@@ -424,7 +466,7 @@ uint32_t NeoMatrixDisplay::renderRhythm(unsigned long now)
     // within the lead time and stays until it has landed; a departure or
     // overflight gets a short card. After every landing comes a break of one
     // rotation screen before the next card, unless that one is about to land.
-    const float leadSec = (float)g_config.card_lead_seconds;
+    const float leadSec = (float)_cfg.card_lead_seconds;
     bool awaitingLanding = false;
     if (_hasCurrent && !_current.landingPlayed && !_current.goAround)
     {
@@ -445,11 +487,11 @@ uint32_t NeoMatrixDisplay::renderRhythm(unsigned long now)
     // In a break, or about to start one (a landed card whose break is still
     // to come): only an aircraft about to land may cut in.
     const bool breakPending = _hasCurrent && _current.landed && !_current.breakTaken &&
-                              g_config.interlude_seconds > 0 && !_ambientActive;
+                              _cfg.interlude_seconds > 0 && !_ambientActive;
     const bool interlude = (_ambientActive && (long)(now - _interludeUntilMs) < 0) || breakPending;
     unsigned long holdMs = kShortCardMs;
     if (_hasCurrent && _current.landed)       holdMs = kLandedHoldMs;
-    else if (_hasCurrent && isArrival(_current)) holdMs = (unsigned long)g_config.display_cycle_seconds * 1000UL;
+    else if (_hasCurrent && isArrival(_current)) holdMs = (unsigned long)_cfg.display_cycle_seconds * 1000UL;
     const bool cardHeld = _hasCurrent && !_ambientActive && (awaitingLanding || now - _shownSinceMs < holdMs);
 
     if (_mode == Mode::Auto && !cardHeld && !_showcaseActive)
@@ -470,13 +512,16 @@ uint32_t NeoMatrixDisplay::renderRhythm(unsigned long now)
         _hasCurrent = false;
     }
 
-    if (s_mapRequestMs)
-    {
-        s_mapPreviewUntil = now + s_mapRequestMs;
-        s_mapRequestMs    = 0;
-    }
+    uint32_t mapReq = 0;
+    uint8_t scrPrev = 0;
+    portENTER_CRITICAL(&s_ipcMux);
+    mapReq = s_mapRequestMs;
+    s_mapRequestMs = 0;
     if (s_screenPreview && (long)(now - s_screenPreviewUntil) >= 0) s_screenPreview = 0;
-    const bool preview = (s_mapPreviewUntil && (long)(now - s_mapPreviewUntil) < 0) || s_screenPreview;
+    scrPrev = s_screenPreview;
+    portEXIT_CRITICAL(&s_ipcMux);
+    if (mapReq) s_mapPreviewUntil = nonZeroDeadline(now, mapReq);
+    const bool preview = (s_mapPreviewUntil && (long)(now - s_mapPreviewUntil) < 0) || scrPrev;
     if (!preview) s_mapPreviewUntil = 0;
 
     // Back to the current approach card once its landing is due (during a
@@ -497,14 +542,15 @@ uint32_t NeoMatrixDisplay::renderRhythm(unsigned long now)
     {
         g_oldFrame.copyFrom(g_shownFrame);   // cross-fade from whatever is showing
         _ambientActive  = true;
+        _ambientFading  = true;
         _ambientSinceMs = now;
         _screenSinceMs  = now;
         // A break after a landing shows one screen; it is the next in the
         // rotation each time, so they all come round.
         const bool startBreak = _hasCurrent && _current.landed && !_current.breakTaken;
         if (startBreak) _current.breakTaken = true;
-        _interludeUntilMs = startBreak ? now + (unsigned long)g_config.interlude_seconds * 1000UL : now;
-        nextScreen();
+        _interludeUntilMs = startBreak ? now + (unsigned long)_cfg.interlude_seconds * 1000UL : now;
+        nextScreen(now);
         // One name for every screen (8.0's line-up was missing: an index past the end crashed the display).
         static const char *const kScreenNames[] = {"map", "arrivals", "stats", "weather", "holding", "-", "globe",
                                                    "-", "line-up"};
@@ -517,11 +563,12 @@ uint32_t NeoMatrixDisplay::renderRhythm(unsigned long now)
     {
         // Back to the card with the usual fly-across.
         _ambientActive = false;
+        _ambientFading = false;
         g_oldFrame.copyFrom(g_shownFrame);
         _inTransition = true;
         _transStartMs = now;
         _path = FlyAcross::pathFor(_current.flight.heading, _current.flight.vertical_rate,
-                                   g_config.screen_facing);
+                                   _cfg.screen_facing);
         return 0;
     }
 
@@ -532,27 +579,37 @@ uint32_t NeoMatrixDisplay::renderRhythm(unsigned long now)
         {
             g_oldFrame.copyFrom(g_shownFrame);
             _ambientSinceMs = now;
+            _ambientFading  = true;
             _screenSinceMs  = now;
-            nextScreen();
+            nextScreen(now);
         }
         renderAmbient(now);
-        const uint32_t t = now - _ambientSinceMs;
-        if (t < kAmbientFadeMs)
+        if (_ambientFading)
         {
-            crossFade(g_oldFrame, (float)t / kAmbientFadeMs);
-            present();
-            return kAnimFrameMs;
+            const uint32_t t = now - _ambientSinceMs;
+            if (t < kAmbientFadeMs)
+            {
+                crossFade(g_oldFrame, (float)t / kAmbientFadeMs);
+                present();
+                return kAnimFrameMs;
+            }
+            _ambientFading = false;
         }
         present();
         return kCardFrameMs;
     }
 
     renderHeld(now);
-    if (now - _storyFadeMs < kAmbientFadeMs)
+    if (_storyFading)
     {
-        crossFade(g_oldFrame, (float)(now - _storyFadeMs) / kAmbientFadeMs);
-        present();
-        return kAnimFrameMs;
+        const uint32_t t = now - _storyFadeMs;
+        if (t < kAmbientFadeMs)
+        {
+            crossFade(g_oldFrame, (float)t / kAmbientFadeMs);
+            present();
+            return kAnimFrameMs;
+        }
+        _storyFading = false;
     }
     present();
     return kCardFrameMs;
@@ -565,7 +622,7 @@ uint32_t NeoMatrixDisplay::renderRhythm(unsigned long now)
 uint8_t NeoMatrixDisplay::storyPage(unsigned long now, uint32_t &pageMs)
 {
     pageMs = 0;
-    if (!(g_config.screens & 128) || _mode != Mode::Auto || _showcaseActive || !_hasCurrent ||
+    if (!(_cfg.screens & 128) || _mode != Mode::Auto || _showcaseActive || !_hasCurrent ||
         _current.landed || _current.goAround || !isArrival(_current))
         return 0;
     const float eta = entryEta(_current, now);
@@ -577,7 +634,7 @@ uint8_t NeoMatrixDisplay::storyPage(unsigned long now, uint32_t &pageMs)
     if (_globe.valid && strcmp(_globe.ident, (_current.flight.ident_iata.length() ?
                                               _current.flight.ident_iata : _current.flight.ident).c_str()) == 0)
         pages[np++] = 1;
-    if (g_config.screens & 0x100)
+    if (_cfg.screens & 0x100)
     {
         LineupScreen::Plane p[LineupScreen::kMax];
         if (LineupScreen::collect(_traffic, now, p) >= 2) pages[np++] = 3;
@@ -611,6 +668,7 @@ void NeoMatrixDisplay::renderHeld(unsigned long now)
     {
         g_oldFrame.copyFrom(g_shownFrame);   // cross-fade between the pages
         _storyFadeMs = now;
+        _storyFading = true;
         _storyPage = page;
     }
     if (page == 1)
@@ -664,7 +722,7 @@ float NeoMatrixDisplay::entryEta(const Entry &e, unsigned long now) const
 // the arrivals board). imminentOnly: just approaches about to land.
 int NeoMatrixDisplay::dueIndex(unsigned long now, bool imminentOnly) const
 {
-    const float leadSec = (float)g_config.card_lead_seconds;
+    const float leadSec = (float)_cfg.card_lead_seconds;
     for (size_t i = 0; i < _queue.size(); ++i)
     {
         const Entry &e = _queue[i];
@@ -679,33 +737,33 @@ int NeoMatrixDisplay::dueIndex(unsigned long now, bool imminentOnly) const
     return -1;
 }
 
-bool NeoMatrixDisplay::screenAvailable(Screen s) const
+bool NeoMatrixDisplay::screenAvailable(Screen s, unsigned long now) const
 {
-    if (!(g_config.screens & (1u << (uint8_t)s))) return false;
+    if (!(_cfg.screens & (1u << (uint8_t)s))) return false;
     switch (s)
     {
         case Screen::Map:      return !_traffic.empty();
         case Screen::Arrivals: return _arrivalCount > 0 || departuresPage();
         case Screen::Weather:  return _metar.valid;
-        case Screen::Holding:  return _holds.total(millis()) > 0;
+        case Screen::Holding:  return _holds.total(now) > 0;
         case Screen::Departures: return false;   // a page of the arrivals board
         case Screen::Globe:    return _globe.valid;
         case Screen::FinalPages: return false;
         case Screen::Lineup:
         {
             LineupScreen::Plane p[LineupScreen::kMax];
-            return LineupScreen::collect(_traffic, millis(), p) >= 2;
+            return LineupScreen::collect(_traffic, now, p) >= 2;
         }
         default:               return true;
     }
 }
 
-void NeoMatrixDisplay::nextScreen()
+void NeoMatrixDisplay::nextScreen(unsigned long now)
 {
     for (int k = 1; k <= (int)Screen::Count; ++k)
     {
         const Screen s = (Screen)(((int)_screen + k) % (int)Screen::Count);
-        if (screenAvailable(s)) { _screen = s; return; }
+        if (screenAvailable(s, now)) { _screen = s; return; }
     }
     _screen = Screen::Map;   // nothing enabled or available: the map / scanning screen
 }
@@ -739,28 +797,31 @@ uint32_t NeoMatrixDisplay::shownFor(Screen s, unsigned long now)
 void NeoMatrixDisplay::renderAmbient(unsigned long now)
 {
     // Web previews, then the button-selected mode, then the rotation.
+    char skyLook[24];
+    const bool skyPrev = readSkyPreview(now, skyLook, sizeof(skyLook));
+    const uint8_t scrPrev = s_screenPreview;
     Screen s = _screen;
-    if      (s_screenPreview == 1) s = Screen::Stats;
-    else if (s_screenPreview == 2) { InfoScreens::renderNightScene(g_workFrame, now, _weather, s_skyPreviewUntil ? Sky::preview(s_skyPreview) : _sky); return; }
-    else if (s_screenPreview == 7) { InfoScreens::renderDaySummary(g_workFrame, _stats, shownFor(Screen::Map, now)); return; }
-    else if (s_screenPreview == 10)
+    if      (scrPrev == 1) s = Screen::Stats;
+    else if (scrPrev == 2) { InfoScreens::renderNightScene(g_workFrame, now, _weather, skyPrev ? Sky::preview(skyLook) : _sky); return; }
+    else if (scrPrev == 7) { InfoScreens::renderDaySummary(g_workFrame, _stats, shownFor(Screen::Map, now)); return; }
+    else if (scrPrev == 10)
     {
         // The year (9.0): its five pages, four seconds each.
         const uint32_t t = shownFor(Screen::Map, now);
         InfoScreens::renderYear(g_workFrame, _year, (int)(t / 4000) % 5, t % 4000);
         return;
     }
-    else if (s_screenPreview == 3) s = Screen::Arrivals;
-    else if (s_screenPreview == 4) s = Screen::Weather;
-    else if (s_screenPreview == 5) s = Screen::Holding;
-    else if (s_screenPreview == 6) s = Screen::Globe;
-    else if (s_screenPreview == 8)
+    else if (scrPrev == 3) s = Screen::Arrivals;
+    else if (scrPrev == 4) s = Screen::Weather;
+    else if (scrPrev == 5) s = Screen::Holding;
+    else if (scrPrev == 6) s = Screen::Globe;
+    else if (scrPrev == 8)
     {
         LineupScreen::Plane p[LineupScreen::kMax];
         int n = LineupScreen::collect(_traffic, now, p);
         if (n < 2) n = LineupScreen::demo(p);   // nobody on final: a busy morning
         LineupScreen::render(g_workFrame, p, n, shownFor(Screen::Lineup, now),
-                             s_skyPreviewUntil ? Sky::preview(s_skyPreview) : _sky);
+                             skyPrev ? Sky::preview(skyLook) : _sky);
         return;
     }
     else if (s_mapPreviewUntil)    s = Screen::Map;
@@ -838,7 +899,7 @@ void NeoMatrixDisplay::renderAmbient(unsigned long now)
         case Screen::Globe:
         {
             refreshGlobe(now);
-            if (!_globe.valid && _hasCurrent) noteGlobe(_current);
+            if (!_globe.valid && _hasCurrent) noteGlobe(_current, now);
             if (_globe.valid)
                 Globe::render(g_workFrame, _globe, shownFor(s, now), time(nullptr));
             else
@@ -857,7 +918,7 @@ void NeoMatrixDisplay::renderAmbient(unsigned long now)
         }
         case Screen::Weather:
             InfoScreens::renderWeather(g_workFrame, _metar, _runwayInUse, now,
-                                       s_skyPreviewUntil ? Sky::preview(s_skyPreview) : _sky, _mood, _outlook);
+                                       skyPrev ? Sky::preview(skyLook) : _sky, _mood, _outlook);
             return;
         case Screen::Lineup:
         {
@@ -870,7 +931,7 @@ void NeoMatrixDisplay::renderAmbient(unsigned long now)
         {
             HoldTracker::Row rows[Airport::kMaxHolds + 1];
             int n = _holds.rows(rows, Airport::kMaxHolds + 1, now);
-            if (s_screenPreview == 5 && _holds.total(now) == 0)
+            if (scrPrev == 5 && _holds.total(now) == 0)
             {
                 // Preview with nothing holding: a busy morning at Heathrow.
                 static const HoldTracker::Row kDemo[] = {
@@ -885,11 +946,11 @@ void NeoMatrixDisplay::renderAmbient(unsigned long now)
         default:
             break;
     }
-    const bool homeSet = g_config.home_lat != 0 || g_config.home_lon != 0;
+    const bool homeSet = _cfg.home_lat != 0 || _cfg.home_lon != 0;
     MapRenderer::render(g_workFrame, _traffic, now,
-                        _showcaseActive ? NAN : homeSet ? g_config.home_lat : g_config.center_lat,
-                        _showcaseActive ? NAN : homeSet ? g_config.home_lon : g_config.center_lon, _runwayArr, _runwayDep,
-                        Sky::mapLight(s_skyPreviewUntil ? Sky::preview(s_skyPreview) : _sky));
+                        _showcaseActive ? NAN : homeSet ? _cfg.home_lat : _cfg.center_lat,
+                        _showcaseActive ? NAN : homeSet ? _cfg.home_lon : _cfg.center_lon, _runwayArr, _runwayDep,
+                        Sky::mapLight(skyPrev ? Sky::preview(skyLook) : _sky));
 }
 
 int NeoMatrixDisplay::statsPages() const
@@ -928,11 +989,18 @@ bool NeoMatrixDisplay::yearSeason() const
 // mode, and no showcase, preview or demo the web page has just asked for.
 bool NeoMatrixDisplay::nightWatchNow(unsigned long now) const
 {
-    if (s_screenPreview == 9) return true;   // the web page's "Show night watch"
-    if (!g_config.night_watch || !isNightActive() || _mode != Mode::Auto || _showcaseActive) return false;
-    if (s_screenPreview && s_screenPreview != 9) return false;
-    if (s_mapPreviewUntil || s_skyPreviewUntil) return false;
-    if (s_demoUntil && (long)(now - s_demoUntil) < 0) return false;
+    uint8_t scrPrev = 0;
+    unsigned long skyUntil = 0, demoUntil = 0;
+    portENTER_CRITICAL(&s_ipcMux);
+    scrPrev = s_screenPreview;
+    skyUntil = s_skyPreviewUntil;
+    demoUntil = s_demoUntil;
+    portEXIT_CRITICAL(&s_ipcMux);
+    if (scrPrev == 9) return true;   // the web page's "Show night watch"
+    if (!_cfg.night_watch || !isNightActive() || _mode != Mode::Auto || _showcaseActive) return false;
+    if (scrPrev && scrPrev != 9) return false;
+    if (s_mapPreviewUntil || skyUntil) return false;
+    if (demoUntil && (long)(now - demoUntil) < 0) return false;
     return true;
 }
 
@@ -951,9 +1019,9 @@ void NeoMatrixDisplay::renderNightWatch(unsigned long now)
     const time_t wall = time(nullptr);
     if (_arrivalCount > 0 && !isnan(_arrivals[0].etaSec) && wall > 1600000000)
         t.next = wall + (time_t)max(0.0f, _arrivals[0].etaSec - (now - _arrivals[0].dataMs) / 1000.0f);
-    const bool homeSet = g_config.home_lat != 0 || g_config.home_lon != 0;
+    const bool homeSet = _cfg.home_lat != 0 || _cfg.home_lon != 0;
     NightWatch::render(g_workFrame, now, _sky, _weather, _traffic,
-                       homeSet ? g_config.home_lat : g_config.center_lat,
-                       homeSet ? g_config.home_lon : g_config.center_lon,
-                       FlyAcross::facingDegrees(g_config.screen_facing), t);
+                       homeSet ? _cfg.home_lat : _cfg.center_lat,
+                       homeSet ? _cfg.home_lon : _cfg.center_lon,
+                       FlyAcross::facingDegrees(_cfg.screen_facing), t);
 }

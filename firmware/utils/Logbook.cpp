@@ -52,11 +52,15 @@ namespace
 
     void saveRecords()
     {
+        Storage::Lock lk;
         if (!Storage::mayWrite(sizeof(s_rec), "the logbook's records")) return;
-        File f = LittleFS.open(kRecords, "w");
+        const char *tmp = "/log/records.tmp";
+        File f = LittleFS.open(tmp, "w");
         if (!f) return;
-        f.write((const uint8_t *)&s_rec, sizeof(s_rec));
+        const bool ok = f.write((const uint8_t *)&s_rec, sizeof(s_rec)) == sizeof(s_rec);
         f.close();
+        if (ok) LittleFS.rename(tmp, kRecords);
+        else    LittleFS.remove(tmp);
     }
 
     // Writes to a client for at most 8 s (a phone that stops reading).
@@ -125,25 +129,35 @@ namespace
                 if (!out) { in.close(); return; }
                 File again = LittleFS.open(kEvents, "r");
                 Logbook::Event x;
-                for (size_t i = 0; i < at && again.read((uint8_t *)&x, sizeof(x)) == sizeof(x); ++i)
-                    out.write((const uint8_t *)&x, sizeof(x));
-                again.close();
+                bool copyOk = (bool)again;
+                for (size_t i = 0; copyOk && i < at && again.read((uint8_t *)&x, sizeof(x)) == sizeof(x); ++i)
+                    copyOk = out.write((const uint8_t *)&x, sizeof(x)) == sizeof(x);
+                if (again) again.close();
+                if (!copyOk) { out.close(); LittleFS.remove("/log/events.tmp"); in.close(); return; }
             }
             ++at;
             if (repeat) ++dropped;
-            else if (out) out.write((const uint8_t *)&e, sizeof(e));
+            else if (out && out.write((const uint8_t *)&e, sizeof(e)) != sizeof(e))
+            {
+                out.close();
+                LittleFS.remove("/log/events.tmp");
+                in.close();
+                return;
+            }
         }
         in.close();
         if (!out) return;
         out.close();
-        LittleFS.remove(kEvents);
-        LittleFS.rename("/log/events.tmp", kEvents);
-        Log.printf("Logbook: removed %d repeated go-arounds\n", dropped);
+        if (LittleFS.rename("/log/events.tmp", kEvents))
+            Log.printf("Logbook: removed %d repeated go-arounds\n", dropped);
+        else
+            LittleFS.remove("/log/events.tmp");
     }
 }
 
 int Logbook::goAroundsSince(uint32_t t)
 {
+    Storage::Lock lk;
     File f = LittleFS.open(kEvents, "r");
     if (!f) return 0;
     Event e;
@@ -155,14 +169,16 @@ int Logbook::goAroundsSince(uint32_t t)
 
 void Logbook::begin()
 {
-    if (!LittleFS.exists(kDir)) LittleFS.mkdir(kDir);
+    Storage::Lock lk;
+    if (!Storage::exists(kDir)) LittleFS.mkdir(kDir);
     dropRepeatGoArounds();
     File f = LittleFS.open(kRecords, "r");
     if (f && f.read((uint8_t *)&s_rec, sizeof(s_rec)) != sizeof(s_rec)) s_rec = Records();
     if (f) f.close();
+    const long dsz = Storage::size(kDays), esz = Storage::size(kEvents);
     Log.printf("Logbook: %u days, %u events, %u airlines and %u types; busiest day %u\n",
-               (unsigned)(LittleFS.exists(kDays) ? LittleFS.open(kDays, "r").size() / sizeof(Day) : 0),
-               (unsigned)(LittleFS.exists(kEvents) ? LittleFS.open(kEvents, "r").size() / sizeof(Event) : 0),
+               (unsigned)(dsz > 0 ? (size_t)dsz / sizeof(Day) : 0),
+               (unsigned)(esz > 0 ? (size_t)esz / sizeof(Event) : 0),
                s_rec.airlines, s_rec.types, s_rec.bestDay);
 }
 
@@ -170,6 +186,7 @@ const Logbook::Records &Logbook::records() { return s_rec; }
 
 void Logbook::addEvent(const Event &e)
 {
+    Storage::Lock lk;
     if (!Storage::mayWrite(sizeof(e), "the logbook")) return;
     File f = LittleFS.open(kEvents, "a");
     if (!f) return;
@@ -179,6 +196,7 @@ void Logbook::addEvent(const Event &e)
 
 void Logbook::addDay(const Day &d, const std::vector<Tally> &tallies, char *line1, size_t len1, char *line2, size_t len2)
 {
+    Storage::Lock lk;
     line1[0] = line2[0] = 0;
     if (!d.date) return;
     // The day: appended, or replacing the last if it is the same day again
@@ -200,8 +218,9 @@ void Logbook::addDay(const Day &d, const std::vector<Tally> &tallies, char *line
             if (f.read((uint8_t *)&last, sizeof(last)) == sizeof(last) && last.date == d.date) { at -= sizeof(Day); again = true; }
         }
         f.seek(at);
-        f.write((const uint8_t *)&d, sizeof(d));
+        const bool ok = f.write((const uint8_t *)&d, sizeof(d)) == sizeof(d);
         f.close();
+        if (!ok) return;
     }
     if (!s_rec.since) s_rec.since = d.date;
     if (again) return;
@@ -274,8 +293,10 @@ void Logbook::addDay(const Day &d, const std::vector<Tally> &tallies, char *line
                 it.firstDay = it.lastDay = today;
                 it.days = 1;
                 it.count = tallies[t].n;
-                f.write((const uint8_t *)&it, sizeof(it));
-                if (it.kind == 0) ++s_rec.airlines; else ++s_rec.types;
+                if (f.write((const uint8_t *)&it, sizeof(it)) == sizeof(it))
+                {
+                    if (it.kind == 0) ++s_rec.airlines; else ++s_rec.types;
+                }
             }
             f.close();
             // Milestones: every 25th airline or type.
@@ -303,6 +324,7 @@ void Logbook::writeDaysCsv(WiFiClient &c)
     w.line("date,arrivals,departures,go_arounds,busiest_airline,busiest_n,tightest_s,average_gap_s,runway,runway_n,airlines,types");
     for (int h = 0; h < 24; ++h) { char b[8]; snprintf(b, sizeof(b), ",h%02d", h); w.line(b); }
     w.line("\n");
+    Storage::Lock lk;
     File f = LittleFS.open(kDays, "r");
     if (!f) return;
     Day d;
@@ -326,10 +348,12 @@ void Logbook::writeEventsCsv(WiFiClient &c)
     csvHeader(c, "events");
     Writer w(c);
     w.line("time,kind,flight,detail\n");
+    Storage::Lock lk;
     File f = LittleFS.open(kEvents, "r");
     if (!f) return;
     Event e;
     char line[96], id[10], what[12], when[24];
+    constexpr size_t kKindCount = sizeof(kKinds) / sizeof(kKinds[0]);
     while (w.ok && f.read((uint8_t *)&e, sizeof(e)) == sizeof(e))
     {
         const time_t t = e.at;
@@ -338,7 +362,7 @@ void Logbook::writeEventsCsv(WiFiClient &c)
         strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &lt);
         clean(e.ident, id, sizeof(id));
         clean(e.what, what, sizeof(what));
-        snprintf(line, sizeof(line), "%s,%s,%s,%s\n", e.at ? when : "", e.kind < 6 ? kKinds[e.kind < 7 ? e.kind : 0] : "other", id, what);
+        snprintf(line, sizeof(line), "%s,%s,%s,%s\n", e.at ? when : "", e.kind < kKindCount ? kKinds[e.kind] : "other", id, what);
         w.line(line);
     }
     f.close();
@@ -349,6 +373,7 @@ void Logbook::writeCollectionCsv(WiFiClient &c)
     csvHeader(c, "collection");
     Writer w(c);
     w.line("kind,code,first_seen,last_seen,days,count\n");
+    Storage::Lock lk;
     File f = LittleFS.open(kCollection, "r");
     if (!f) return;
     Item it;
@@ -379,6 +404,7 @@ size_t Logbook::bytesUsed()
 
 bool Logbook::stickerIsNew(uint8_t kind, const char *code)
 {
+    Storage::Lock lk;
     if (!code || !code[0]) return false;
     const time_t now = time(nullptr);
     if (now < 1600000000) return false;
@@ -400,6 +426,7 @@ bool Logbook::stickerIsNew(uint8_t kind, const char *code)
 
 int Logbook::noteOrigin(const char *icao, const char *ident)
 {
+    Storage::Lock lk;
     if (!icao || strlen(icao) != 4 || !ident || !ident[0]) return 0;
     const time_t now = time(nullptr);
     if (now < 1600000000) return 0;
@@ -444,8 +471,9 @@ int Logbook::noteOrigin(const char *icao, const char *ident)
     it.days = 1;
     it.count = 1;
     f.seek(pos);
-    f.write((const uint8_t *)&it, sizeof(it));
+    const bool wrote = f.write((const uint8_t *)&it, sizeof(it)) == sizeof(it);
     f.close();
+    if (!wrote) return 0;
     ++s_rec.airports;
     saveRecords();
     Log.printf("Logbook: a first arrival from %s (%s)\n", icao, ident);
@@ -482,6 +510,7 @@ void Logbook::writeAirframesCsv(WiFiClient &c)
 
 bool Logbook::year(uint16_t yr, Year &y)
 {
+    Storage::Lock lk;
     y = Year();
     y.year = yr;
     uint32_t hours[24] = {};
@@ -552,20 +581,27 @@ bool Logbook::year(uint16_t yr, Year &y)
 
 void Logbook::recordsJson(String &out)
 {
+    Records rec;
+    size_t days = 0, events = 0, used = 0;
+    {
+        Storage::Lock lk;
+        rec = s_rec;
+        const long dsz = Storage::size(kDays), esz = Storage::size(kEvents);
+        days   = dsz > 0 ? (size_t)dsz / sizeof(Day)   : 0;
+        events = esz > 0 ? (size_t)esz / sizeof(Event) : 0;
+        used   = bytesUsed();
+    }
     char a[12] = "", b[12] = "", t[12] = "", s[12] = "";
-    if (s_rec.bestDayDate) ymdText(s_rec.bestDayDate, a, sizeof(a));
-    if (s_rec.bestGaDate) ymdText(s_rec.bestGaDate, b, sizeof(b));
-    if (s_rec.tightDate) ymdText(s_rec.tightDate, t, sizeof(t));
-    if (s_rec.since) ymdText(s_rec.since, s, sizeof(s));
-    size_t days = 0, events = 0;
-    if (LittleFS.exists(kDays)) { File f = LittleFS.open(kDays, "r"); days = f.size() / sizeof(Day); f.close(); }
-    if (LittleFS.exists(kEvents)) { File f = LittleFS.open(kEvents, "r"); events = f.size() / sizeof(Event); f.close(); }
+    if (rec.bestDayDate) ymdText(rec.bestDayDate, a, sizeof(a));
+    if (rec.bestGaDate) ymdText(rec.bestGaDate, b, sizeof(b));
+    if (rec.tightDate) ymdText(rec.tightDate, t, sizeof(t));
+    if (rec.since) ymdText(rec.since, s, sizeof(s));
     char buf[400];
     snprintf(buf, sizeof(buf),
              "{\"since\":\"%s\",\"days\":%u,\"events\":%u,\"bytes\":%u,\"best_day\":%u,\"best_day_date\":\"%s\","
              "\"best_go_arounds\":%u,\"best_go_arounds_date\":\"%s\",\"tightest\":%u,\"tightest_date\":\"%s\","
              "\"airlines\":%u,\"types\":%u,\"airports\":%u,\"airframes\":%u,\"windiest\":%u}",
-             s, (unsigned)days, (unsigned)events, (unsigned)bytesUsed(), s_rec.bestDay, a, s_rec.bestGa, b,
-             s_rec.tightest, t, s_rec.airlines, s_rec.types, s_rec.airports, (unsigned)Airframes::count(), s_rec.windiest);
+             s, (unsigned)days, (unsigned)events, (unsigned)used, rec.bestDay, a, rec.bestGa, b,
+             rec.tightest, t, rec.airlines, rec.types, rec.airports, (unsigned)Airframes::count(), rec.windiest);
     out = buf;
 }

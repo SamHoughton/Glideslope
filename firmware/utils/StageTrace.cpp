@@ -64,9 +64,12 @@ void StageTrace::mark(Task t, uint8_t stage, uint8_t detail)
 void StageTrace::describe(Task t, char *out, size_t len)
 {
     const uint8_t s = s_stage[t];
+    const uint8_t d = s_detail[t];
+    const uint32_t m = s_markMs[t];
+    const uint32_t now = millis();
+    const uint32_t ago = (int32_t)(now - m) >= 0 ? (now - m) / 1000 : 0;
     const char *what = t == Display ? displayStage(s) : t == Web ? webStage(s) : mainStage(s);
-    snprintf(out, len, "%s (detail %u), %lus ago", what, (unsigned)s_detail[t],
-             (unsigned long)((millis() - s_markMs[t]) / 1000));
+    snprintf(out, len, "%s (detail %u), %lus ago", what, (unsigned)d, (unsigned long)ago);
 }
 
 static char s_lastReset[192] = "unknown";
@@ -90,7 +93,7 @@ void StageTrace::reportAtBoot()
     else
         snprintf(s_lastReset, sizeof(s_lastReset), "%s", why);
     Log.printf("Boot: last reset: %s\n", s_lastReset);
-    static char dump[256];
+    char dump[256];
     if (coreDump(dump, sizeof(dump))) Log.printf("Boot: core dump saved: %s\n", dump);
     s_magic = 0;
 }

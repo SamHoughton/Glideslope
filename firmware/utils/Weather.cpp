@@ -16,18 +16,28 @@ namespace
         return true;
     }
 
-    // Wind group: dddffKT, dddffGggKT, VRBffKT (ff may be three digits).
+    // Wind group: dddffKT, dddffGggKT, VRBffKT, or dddffMPS (China/Russia/CIS).
     bool parseWind(const char *t, Metar &m)
     {
         const size_t n = strlen(t);
-        if (n < 7 || strcmp(t + n - 2, "KT") != 0) return false;
+        bool mps = false;
+        if (n >= 8 && strcmp(t + n - 3, "MPS") == 0) mps = true;
+        else if (n < 7 || strcmp(t + n - 2, "KT") != 0) return false;
         if (strncmp(t, "VRB", 3) == 0) m.windDir = -1;
         else if (allDigits(t, 3))      m.windDir = (t[0] - '0') * 100 + (t[1] - '0') * 10 + (t[2] - '0');
         else return false;
         const char *p = t + 3;
-        m.windKt = atoi(p);
+        if (!isdigit((unsigned char)*p)) return false;
+        int spd = atoi(p);
         const char *g = strchr(p, 'G');
-        m.gustKt = g ? atoi(g + 1) : 0;
+        int gst = g ? atoi(g + 1) : 0;
+        if (mps)
+        {
+            spd = (int)lroundf(spd * 1.94384f);
+            gst = gst ? (int)lroundf(gst * 1.94384f) : 0;
+        }
+        m.windKt = spd;
+        m.gustKt = gst;
         if (m.windKt == 0) m.windDir = -1;   // calm
         return true;
     }
@@ -36,7 +46,8 @@ namespace
     bool isWeather(const char *t)
     {
         static const char *const kCodes[] = {"DZ", "RA", "SN", "SG", "PL", "GR", "GS", "FG", "BR",
-                                             "HZ", "FU", "TS", "SH", "FZ", "SQ", "DS", "SS", "UP"};
+                                             "HZ", "FU", "TS", "SH", "FZ", "SQ", "DS", "SS", "UP",
+                                             "BC", "MI", "PR", "DR", "BL", "DU", "SA"};
         const char *p = t;
         if (*p == '+' || *p == '-') ++p;
         if (strncmp(p, "VC", 2) == 0) p += 2;
@@ -45,13 +56,27 @@ namespace
             if (strncmp(p, c, 2) == 0) return true;
         return false;
     }
+
+    // 4-digit visibility, optionally followed by NDV or a compass direction (N/NE/E/SE/S/SW/W/NW).
+    bool isMetricVis(const char *t)
+    {
+        const size_t l = strlen(t);
+        if (l < 4 || !allDigits(t, 4)) return false;
+        if (l == 4) return true;
+        const char *sfx = t + 4;
+        if (strcmp(sfx, "NDV") == 0) return true;
+        static const char *const kDirs[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+        for (const char *d : kDirs) if (strcmp(sfx, d) == 0) return true;
+        return false;
+    }
 }
 
 bool Weather::parse(const char *raw, Metar &m)
 {
     m = Metar();
+    if (!raw) return false;
     strlcpy(m.raw, raw, sizeof(m.raw));
-    char buf[sizeof(m.raw)];
+    char buf[256];
     strlcpy(buf, raw, sizeof(buf));
 
     bool haveWind = false;
@@ -59,6 +84,12 @@ bool Weather::parse(const char *raw, Metar &m)
     char *save = nullptr;
     for (char *t = strtok_r(buf, " \r\n", &save); t; t = strtok_r(nullptr, " \r\n", &save))
     {
+        // Stop before remarks and ICAO TREND sections so forecast conditions
+        // (TEMPO TSRA, BECMG 0800 FG) never overwrite current observations.
+        if (haveWind && (strcmp(t, "RMK") == 0 || strcmp(t, "NOSIG") == 0 ||
+                         strcmp(t, "TEMPO") == 0 || strcmp(t, "BECMG") == 0 ||
+                         strcmp(t, "INTER") == 0 || strncmp(t, "PROB", 4) == 0))
+            break;
         if (!m.station[0] && !haveWind && strlen(t) == 4 && isalpha((unsigned char)t[0]) &&
             isalpha((unsigned char)t[1]) && isalnum((unsigned char)t[2]) && isalnum((unsigned char)t[3]))
         {
@@ -74,9 +105,9 @@ bool Weather::parse(const char *raw, Metar &m)
         }
         if (!haveWind) { haveWind = parseWind(t, m); continue; }
         if (strcmp(t, "CAVOK") == 0) { m.cavok = true; m.visM = 9999; strlcpy(m.visText, "CAVOK", sizeof(m.visText)); continue; }
-        if (m.visM < 0 && strlen(t) == 4 && allDigits(t, 4))
+        if (m.visM < 0 && isMetricVis(t))
         {
-            m.visM = atoi(t);
+            m.visM = (t[0] - '0') * 1000 + (t[1] - '0') * 100 + (t[2] - '0') * 10 + (t[3] - '0');
             if (m.visM >= 9999)      snprintf(m.visText, sizeof(m.visText), "10KM+");
             else if (m.visM >= 5000) snprintf(m.visText, sizeof(m.visText), "%dKM", m.visM / 1000);
             else                     snprintf(m.visText, sizeof(m.visText), "%dM", m.visM);
@@ -87,16 +118,19 @@ bool Weather::parse(const char *raw, Metar &m)
         if (m.visM < 0 && tl > 2 && strcmp(t + tl - 2, "SM") == 0)
         {
             const char *p = t + ((t[0] == 'P' || t[0] == 'M') ? 1 : 0);
-            float miles = atof(p);
-            const char *slash = strchr(p, '/');
-            if (slash) miles = atof(p) / max(1.0, atof(slash + 1));
-            if (whole > 0) miles += whole;
-            m.visM = miles >= 6 ? 9999 : (int)lroundf(miles * 1609.34f);
-            if (miles == (int)miles) snprintf(m.visText, sizeof(m.visText), "%s%dSM", t[0] == 'P' ? "" : "", (int)miles);
-            else                     snprintf(m.visText, sizeof(m.visText), "%.1fSM", miles);
-            if (t[0] == 'P') strlcat(m.visText, "+", sizeof(m.visText));
-            whole = -1;
-            continue;
+            if (isdigit((unsigned char)*p))
+            {
+                float miles = atof(p);
+                const char *slash = strchr(p, '/');
+                if (slash) miles = atof(p) / max(1.0, atof(slash + 1));
+                if (whole > 0) miles += whole;
+                m.visM = miles >= 6 ? 9999 : (int)lroundf(miles * 1609.34f);
+                if (miles == (int)miles) snprintf(m.visText, sizeof(m.visText), "%dSM", (int)miles);
+                else                     snprintf(m.visText, sizeof(m.visText), "%.1fSM", miles);
+                if (t[0] == 'P') strlcat(m.visText, "+", sizeof(m.visText));
+                whole = -1;
+                continue;
+            }
         }
         whole = (haveWind && m.visM < 0 && tl <= 2 && allDigits(t, tl)) ? atoi(t) : -1;
         if (isWeather(t))
@@ -120,13 +154,20 @@ bool Weather::parse(const char *raw, Metar &m)
             if (m.ceilingFt < 0 || ft < m.ceilingFt) m.ceilingFt = ft;
             continue;
         }
-        // Temperature/dew point: "14/12", "M01/M03".
+        // Temperature/dew point: "14/12", "M01/M03", "14///".
         const char *slash = strchr(t, '/');
-        if (slash && m.tempC == -99 && (isdigit((unsigned char)t[0]) || t[0] == 'M') &&
-            (slash - t == 2 || slash - t == 3))
+        if (slash && m.tempC == -99)
         {
             const bool neg = t[0] == 'M';
-            m.tempC = atoi(t + (neg ? 1 : 0)) * (neg ? -1 : 1);
+            const int lhsLen = (int)(slash - t);
+            const char *rhs = slash + 1;
+            const bool lhsOk = (neg && lhsLen == 3 && allDigits(t + 1, 2)) ||
+                               (!neg && lhsLen == 2 && allDigits(t, 2));
+            const bool rhsOk = (rhs[0] == 'M' && strlen(rhs) == 3 && allDigits(rhs + 1, 2)) ||
+                               (strlen(rhs) == 2 && allDigits(rhs, 2)) ||
+                               strcmp(rhs, "//") == 0 || rhs[0] == '\0';
+            if (lhsOk && rhsOk)
+                m.tempC = atoi(t + (neg ? 1 : 0)) * (neg ? -1 : 1);
         }
         if (t[0] == 'Q' && strlen(t) == 5 && allDigits(t + 1, 4)) m.qnh = atoi(t + 1);
         if (t[0] == 'A' && strlen(t) == 5 && allDigits(t + 1, 4) && !m.qnh)
@@ -134,7 +175,6 @@ bool Weather::parse(const char *raw, Metar &m)
             m.altInHg100 = atoi(t + 1);
             m.qnh = (int)lroundf(m.altInHg100 / 100.0f * 33.8639f);
         }
-        if (strncmp(t, "RMK", 3) == 0) break;
     }
     m.valid = haveWind;
     return m.valid;
@@ -178,16 +218,25 @@ bool Weather::fetch(Metar &out, const char *others, void (*onOther)(const Metar 
         line.trim();
         if (!line.length()) continue;
         if (!first[0]) strlcpy(first, line.c_str(), sizeof(first));
-        if (continued) { if (inTaf) tafFeed(*taf, line.c_str(), now); continue; }
+        if (continued) { if (inTaf && now > 1600000000) tafFeed(*taf, line.c_str(), now); continue; }
         if (line.startsWith("TAF"))
         {
-            // "TAF [AMD|COR] EGLL ...": only the airport's own.
+            // "TAF [AMD] [COR] EGLL ...": only the airport's own, once NTP is synced.
             inTaf = false;
-            if (taf)
+            if (taf && now > 1600000000)
             {
-                const int at = (line.startsWith("TAF AMD ") || line.startsWith("TAF COR ")) ? 8 : 4;
+                const char *p = line.c_str() + 3;
                 char st[5] = "";
-                if ((int)line.length() > at) strlcpy(st, line.c_str() + at, sizeof(st));
+                while (*p)
+                {
+                    while (*p == ' ') ++p;
+                    const char *q = p;
+                    while (*q && *q != ' ') ++q;
+                    const size_t l = (size_t)(q - p);
+                    if ((l == 3 && (!strncmp(p, "AMD", 3) || !strncmp(p, "COR", 3)))) { p = q; continue; }
+                    if (l == 4) { memcpy(st, p, 4); st[4] = '\0'; }
+                    break;
+                }
                 if (strcasecmp(st, g_airport.icao) == 0) { tafBegin(*taf); tafFeed(*taf, line.c_str(), now); inTaf = true; }
             }
             continue;
@@ -298,7 +347,8 @@ double Weather::qnhAltitudeM(double pressureAltM)
     if (!qnh || isnan(pressureAltM)) return pressureAltM;
     const double ft = pressureAltM * 3.28084;
     const double full = (qnh - 1013.25) * 27.0;   // ft
-    const double k = ft <= 6000 ? 1.0 : ft >= 7000 ? 0.0 : (7000 - ft) / 1000.0;
+    const double ta = g_airport.transAltFt > 0 ? (double)g_airport.transAltFt : 6000.0;
+    const double k = ft <= ta ? 1.0 : ft >= ta + 1000.0 ? 0.0 : (ta + 1000.0 - ft) / 1000.0;
     return (ft + full * k) / 3.28084;
 }
 
@@ -328,8 +378,9 @@ void Weather::moodLines(Mood k, const Metar &m, char *l1, size_t l1Len, char *l2
 {
     char place[24];
     strlcpy(place, g_airport.name, sizeof(place));
-    for (char *p = place + 1; *p; ++p)   // "HEATHROW" -> "Heathrow", "SAN FRANCISCO" -> "San Francisco"
-        if (p[-1] != ' ') *p = (char)tolower((unsigned char)*p);
+    if (place[0])
+        for (char *p = place + 1; *p; ++p)   // "HEATHROW" -> "Heathrow", "SAN FRANCISCO" -> "San Francisco"
+            if (p[-1] != ' ') *p = (char)tolower((unsigned char)*p);
     if (k == Storm || k == StormNear)
     {
         snprintf(l1, l1Len, "%s", k == Storm ? "Thunderstorm" : "Thunder nearby");
@@ -491,7 +542,22 @@ bool Weather::runwayOutlook(const Taf &t, float currentCourse, time_t now, Outlo
                                                               : tailOn(preferred, w) < 5;
         if (!change) continue;
         const float target = fmodf(currentCourse + 180.0f, 360.0f);
-        if (const RunwayEnd *r = runwayNear(target))
+        const RunwayEnd *r = runwayNear(target);
+        // At intersecting-runway airports, prefer the runway end best aligned into the forecast wind.
+        if (!g_airport.lhrAlternation && w.dir >= 0 && g_airport.runwayCount > 0)
+        {
+            const RunwayEnd *best = nullptr;
+            float bestTail = 1e9f;
+            for (int j = 0; j < g_airport.runwayCount; ++j)
+            {
+                const RunwayEnd &cand = g_airport.runways[j];
+                if (angleBetween(cand.course, currentCourse) < 45.0f) continue;
+                const float tw = tailOn(cand.course, w);
+                if (tw < bestTail) { bestTail = tw; best = &cand; }
+            }
+            if (best) r = best;
+        }
+        if (r)
         {
             strlcpy(out.to, r->name, sizeof(out.to));
             if (strlen(out.to) == 3 && isalpha((unsigned char)out.to[2])) out.to[2] = 0;   // "09L" -> "09"
