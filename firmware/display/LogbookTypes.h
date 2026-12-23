@@ -60,6 +60,13 @@ namespace Logbook
         char     topReg[8] = "";              // the airframe seen on the most days
         char     topType[5] = "";
         uint16_t topDays = 0;
+        // 9.2.2: what the year's figures cover. A board that began logging
+        // part-way through the year (or was off for a while) says so, and in
+        // the logbook's first year everything collected is new, so the panel
+        // says "since" rather than "this year".
+        uint32_t firstDate = 0;               // the first day logged this year, YYYYMMDD (0: none)
+        uint16_t missingDays = 0;             // days between the first and last logged with no record
+        bool     firstYear = false;           // the logbook began this year
     };
 
     // The all-time bests, /log/records.bin.

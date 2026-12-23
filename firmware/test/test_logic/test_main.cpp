@@ -741,6 +741,18 @@ void test_logbook()
     TEST_ASSERT_EQUAL(2, y.goArounds);                // one each day (d2 is a copy of d1)
     TEST_ASSERT_EQUAL(64, y.tightest);
     TEST_ASSERT_EQUAL(2, y.newAirlines);
+    // What the year covers (9.2.2): begun on 20 October, in the logbook's
+    // first year; then a day after two the board was off.
+    TEST_ASSERT_EQUAL(20261020, (int)y.firstDate);
+    TEST_ASSERT_EQUAL(0, y.missingDays);
+    TEST_ASSERT_TRUE(y.firstYear);
+    Logbook::Day d3 = d1;
+    d3.date = 20261024;
+    Logbook::addDay(d3, t1, l1, sizeof(l1), l2, sizeof(l2));
+    TEST_ASSERT_TRUE(Logbook::year(2026, y));
+    TEST_ASSERT_EQUAL(3, y.days);
+    TEST_ASSERT_EQUAL(20261020, (int)y.firstDate);
+    TEST_ASSERT_EQUAL(2, y.missingDays);
     TEST_ASSERT_FALSE(Logbook::year(2025, y));
     LittleFS.wipe();
 }

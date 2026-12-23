@@ -586,12 +586,15 @@ bool Logbook::year(uint16_t yr, Year &y)
     y = Year();
     y.year = yr;
     uint32_t hours[24] = {};
+    uint32_t lastDate = 0;
     {
         File f = LittleFS.open(kDays, "r");
         Day d;
         while (f && f.read((uint8_t *)&d, sizeof(d)) == sizeof(d))
         {
             if (d.date / 10000 != yr) continue;
+            if (!y.firstDate || d.date < y.firstDate) y.firstDate = d.date;
+            if (d.date > lastDate) lastDate = d.date;
             ++y.days;
             y.arrivals += d.arrivals;
             y.departures += d.departures;
@@ -605,6 +608,15 @@ bool Logbook::year(uint16_t yr, Year &y)
     }
     for (int h = 1; h < 24; ++h)
         if (hours[h] > hours[y.busiestHour]) y.busiestHour = (uint8_t)h;
+    // What the figures cover (9.2.2): days with no record between the first
+    // and the last (the board was off), and whether the logbook began this
+    // year (then everything in the collection is new this year).
+    if (y.firstDate)
+    {
+        const int span = dayNumber(lastDate) - dayNumber(y.firstDate) + 1;
+        y.missingDays = span > y.days ? (uint16_t)(span - y.days) : 0;
+    }
+    y.firstYear = s_rec.since / 10000 == yr;
     const uint16_t from = dayNumber((uint32_t)yr * 10000 + 101), to = dayNumber((uint32_t)yr * 10000 + 1231);
     {
         File f = LittleFS.open(kEvents, "r");

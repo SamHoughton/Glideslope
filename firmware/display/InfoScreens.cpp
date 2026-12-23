@@ -724,11 +724,25 @@ void InfoScreens::renderYear(FrameCanvas &c, const Logbook::Year &y, int page, u
         case 0:
             withCommas((uint32_t)lroundf((y.arrivals + y.departures) * k), big, sizeof(big));
             centredL(c, 20, big, kTitle, Fonts::Large);   // (the huge digits have no comma)
-            withCommas(y.arrivals, a, sizeof(a));
-            withCommas(y.departures, b, sizeof(b));
             {
+                // 9.2.2: a year logged in part (a board that began after
+                // 1 January, or was off for a while) says what it covers,
+                // rather than passing for the airport's whole year.
                 char line[40];
-                snprintf(line, sizeof(line), "%s in, %s out", a, b);
+                const bool lateStart = y.firstDate && y.firstDate % 10000 != 101;
+                if (lateStart)
+                {
+                    dayMonth(y.firstDate, a, sizeof(a));
+                    snprintf(line, sizeof(line), "on %u days since %s", (unsigned)y.days, a);
+                }
+                else if (y.missingDays)
+                    snprintf(line, sizeof(line), "on the %u days logged", (unsigned)y.days);
+                else
+                {
+                    withCommas(y.arrivals, a, sizeof(a));
+                    withCommas(y.departures, b, sizeof(b));
+                    snprintf(line, sizeof(line), "%s in, %s out", a, b);
+                }
                 centred(c, 46, "movements", kDim);
                 centred(c, 55, line, Theme::Soft);
             }
@@ -762,7 +776,15 @@ void InfoScreens::renderYear(FrameCanvas &c, const Logbook::Year &y, int page, u
             break;
         case 3:
         {
-            centred(c, 15, "New this year", Theme::Soft);
+            // In the logbook's first year everything collected is new:
+            // "since" the day it began says what the counts are.
+            if (y.firstYear && y.firstDate && y.firstDate % 10000 != 101)
+            {
+                dayMonth(y.firstDate, a, sizeof(a));
+                snprintf(b, sizeof(b), "Collected since %s", a);
+                centred(c, 15, b, Theme::Soft);
+            }
+            else centred(c, 15, y.firstYear ? "Collected this year" : "New this year", Theme::Soft);
             const struct { uint16_t n; const char *what; } rows[] = {
                 {y.newAirlines, "airlines"}, {y.newTypes, "aircraft types"}, {y.newAirports, "airports"}, {y.newAirframes, "aircraft"}};
             for (int i = 0; i < 4; ++i)

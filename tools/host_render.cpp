@@ -122,6 +122,16 @@ int main(int argc, char **argv)
         y.goArounds = 46; y.rares = 31; y.newAirlines = 74; y.newTypes = 38; y.newAirports = 162; y.newAirframes = 3114;
         strcpy(y.topReg, "G-EUYB"); strcpy(y.topType, "A320"); y.topDays = 61;
         for (int p = 0; p < 5; ++p) { InfoScreens::renderYear(c, y, p, 3000); save(c, (std::string("year_") + char('0' + p)).c_str()); }
+        // A board's first year, begun on 23 October and off for a fortnight
+        // (9.2.2): the pages say what the figures cover.
+        y.days = 49; y.arrivals = 29010; y.departures = 28890;
+        y.firstDate = 20261023; y.missingDays = 15; y.firstYear = true;
+        y.newAirlines = 108; y.newTypes = 66; y.newAirports = 238; y.newAirframes = 7158;
+        InfoScreens::renderYear(c, y, 0, 3000); save(c, "year_since_0");
+        InfoScreens::renderYear(c, y, 3, 3000); save(c, "year_since_3");
+        // Logged from 1 January with gaps: the days it covers.
+        y.firstDate = 20260101; y.firstYear = false; y.days = 340; y.missingDays = 16;
+        InfoScreens::renderYear(c, y, 0, 3000); save(c, "year_gaps_0");
     }
 
     const time_t evening = 1792281600 + 19 * 3600 + 48 * 60;   // 18 Oct 2026, 19:48 UTC

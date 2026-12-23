@@ -35,6 +35,12 @@ phone alerts) were finished alongside 4.0's and shipped together as 4.0.0.
   collections), for measuring.
 
 **Fixes**
+- The year pages (26 December to 2 January) say what they cover. A board
+  that began logging part-way through the year said "2026 at Heathrow" over
+  a total from late October, and "New this year" over everything it had
+  ever collected. Now the movements read "on 49 days since 23 Oct" (or
+  "on the 340 days logged" when it was off for a while), and in the
+  logbook's first year the collection page reads "Collected since 23 Oct".
 - The day's tally is saved in 1 KB pieces. It needed about 11 KB in one
   block, which the memory often lacks after days of running, so a self-heal
   restart could lose the latest counts.
