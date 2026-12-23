@@ -55,4 +55,14 @@ namespace Storage
     // 4 KB buffer from the heap for every call.
     bool exists(const char *path);
     long size(const char *path);
+
+    // Recursive lock serialising concurrent LittleFS reads/writes and flash-backed
+    // store metadata across tasks (loopTask, webcfg, display). No-op in native tests.
+    struct Lock
+    {
+        Lock();
+        ~Lock();
+        Lock(const Lock &) = delete;
+        Lock &operator=(const Lock &) = delete;
+    };
 }

@@ -24,31 +24,38 @@ int                 s_logged = 0;
 
 void *arenaCalloc(size_t n, size_t size)
 {
+    if (size && n > SIZE_MAX / size) return nullptr;
     const size_t bytes = n * size;
     if (bytes >= kLarge)
     {
-        if (s_logged < 6)
-        {
-            ++s_logged;
-            Log.printf("TLS arena: %u-byte buffer asked for\n", (unsigned)bytes);
-        }
         if (bytes <= kSlot)
         {
             int slot = -1;
             portENTER_CRITICAL(&s_mux);
             for (int i = 0; i < kSlots; ++i)
                 if (!s_used[i]) { s_used[i] = true; slot = i; break; }
+            if (slot >= 0) ++s_served;
+            else ++s_overflowed;
             portEXIT_CRITICAL(&s_mux);
             if (slot >= 0)
             {
-                ++s_served;
                 memset(s_slots[slot], 0, bytes);
                 return s_slots[slot];
             }
         }
-        ++s_overflowed;   // both taken, or larger than a slot: the heap, as before
+        else
+        {
+            portENTER_CRITICAL(&s_mux);
+            ++s_overflowed;   // larger than a slot: the heap, as before
+            portEXIT_CRITICAL(&s_mux);
+        }
     }
-    else if (bytes > s_largestSmall) s_largestSmall = bytes;
+    else
+    {
+        portENTER_CRITICAL(&s_mux);
+        if (bytes > s_largestSmall) s_largestSmall = bytes;
+        portEXIT_CRITICAL(&s_mux);
+    }
     return esp_mbedtls_mem_calloc(n, size);
 }
 
@@ -83,7 +90,7 @@ bool slotsFree()
     return free;
 }
 
-uint32_t served() { return s_served; }
-uint32_t overflowed() { return s_overflowed; }
-uint32_t largestSmall() { return s_largestSmall; }
+uint32_t served() { portENTER_CRITICAL(&s_mux); const uint32_t v = s_served; portEXIT_CRITICAL(&s_mux); return v; }
+uint32_t overflowed() { portENTER_CRITICAL(&s_mux); const uint32_t v = s_overflowed; portEXIT_CRITICAL(&s_mux); return v; }
+uint32_t largestSmall() { portENTER_CRITICAL(&s_mux); const uint32_t v = s_largestSmall; portEXIT_CRITICAL(&s_mux); return v; }
 }

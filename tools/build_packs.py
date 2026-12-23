@@ -26,11 +26,13 @@ PACKS = ROOT / 'packs'
 
 def read_list():
     rows = []
-    for line in (PACKS / 'airports.txt').read_text(encoding='utf-8').splitlines():
+    for lineno, line in enumerate((PACKS / 'airports.txt').read_text(encoding='utf-8').splitlines(), 1):
         line = line.split('#')[0].strip()
         if not line:
             continue
         parts = line.split(None, 2)
+        if len(parts) < 2:
+            raise ValueError(f'packs/airports.txt:{lineno}: expected "ICAO IANA-TZ [name]"')
         rows.append((parts[0].upper(), parts[1], parts[2].strip() if len(parts) > 2 else None))
     return rows
 
@@ -56,7 +58,7 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     rebuild = '--all' in sys.argv
     index_path = PACKS / 'index.json'
-    known = {e['icao']: e for e in json.loads(index_path.read_text())['packs']} if index_path.exists() else {}
+    known = {e['icao']: e for e in json.loads(index_path.read_text(encoding='utf-8'))['packs']} if index_path.exists() else {}
     (PACKS / 'previews').mkdir(parents=True, exist_ok=True)
     failed = []
     for icao, tz, name in read_list():

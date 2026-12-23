@@ -327,8 +327,8 @@ bool InfoScreens::renderOrigin(FrameCanvas &c, const FlightInfo &f, const Metar 
     const double rad = M_PI / 180.0;
     const double la1 = from.lat * rad, la2 = g_airport.lat * rad, dlo = (g_airport.lon - from.lon) * rad;
     const double h = sin((la2 - la1) / 2) * sin((la2 - la1) / 2) + cos(la1) * cos(la2) * sin(dlo / 2) * sin(dlo / 2);
-    const float km = (float)(12742.0 * asin(sqrt(h)));
-    if (km < 150) return false;
+    const float km = (float)(12742.0 * asin(sqrt(min(1.0, max(0.0, h)))));
+    if (isnan(km) || km < 150) return false;
 
     c.clear();
     const time_t now = time(nullptr);
@@ -611,9 +611,14 @@ void InfoScreens::renderSpots(FrameCanvas &c, const DailyStats &stats, uint32_t 
         const char *tag = spotTag(sp.kind, col);
         tile(c, 30 + dx, y - 1, 25, 9, FrameCanvas::scale(col, 0.28f));
         c.print(Fonts::Label, 30 + dx + (25 - FrameCanvas::width(Fonts::Label, tag)) / 2, y, tag, col);
-        c.print(Fonts::Label, 59 + dx, y, sp.ident, kTitle);
-        c.print(Fonts::Label, FrameCanvas::W - 2 - FrameCanvas::width(Fonts::Label, sp.what) + dx, y, sp.what,
-                Rgb{150, 200, 235});
+        const int whatX = FrameCanvas::W - 2 - FrameCanvas::width(Fonts::Label, sp.what) + dx;
+        if (whatX - 2 >= 59 + dx)
+        {
+            c.setClip(59 + dx, whatX - 2);
+            c.print(Fonts::Label, 59 + dx, y, sp.ident, kTitle);
+            c.resetClip();
+        }
+        c.print(Fonts::Label, whatX, y, sp.what, Rgb{150, 200, 235});
     }
     if (pages > 1)   // which page: small dots bottom right
         for (int p2 = 0; p2 < pages; ++p2)
@@ -703,6 +708,7 @@ void InfoScreens::renderYear(FrameCanvas &c, const Logbook::Year &y, int page, u
     c.clear();
     char title[24], big[16], a[24], b[24];
     snprintf(title, sizeof(title), "%u at %s", (unsigned)y.year, "the airport");
+    if (g_airport.name[0])
     {
         char name[20];
         strlcpy(name, g_airport.name, sizeof(name));
@@ -718,11 +724,25 @@ void InfoScreens::renderYear(FrameCanvas &c, const Logbook::Year &y, int page, u
         case 0:
             withCommas((uint32_t)lroundf((y.arrivals + y.departures) * k), big, sizeof(big));
             centredL(c, 20, big, kTitle, Fonts::Large);   // (the huge digits have no comma)
-            withCommas(y.arrivals, a, sizeof(a));
-            withCommas(y.departures, b, sizeof(b));
             {
+                // 9.2.2: a year logged in part (a board that began after
+                // 1 January, or was off for a while) says what it covers,
+                // rather than passing for the airport's whole year.
                 char line[40];
-                snprintf(line, sizeof(line), "%s in, %s out", a, b);
+                const bool lateStart = y.firstDate && y.firstDate % 10000 != 101;
+                if (lateStart)
+                {
+                    dayMonth(y.firstDate, a, sizeof(a));
+                    snprintf(line, sizeof(line), "on %u days since %s", (unsigned)y.days, a);
+                }
+                else if (y.missingDays)
+                    snprintf(line, sizeof(line), "on the %u days logged", (unsigned)y.days);
+                else
+                {
+                    withCommas(y.arrivals, a, sizeof(a));
+                    withCommas(y.departures, b, sizeof(b));
+                    snprintf(line, sizeof(line), "%s in, %s out", a, b);
+                }
                 centred(c, 46, "movements", kDim);
                 centred(c, 55, line, Theme::Soft);
             }
@@ -756,7 +776,15 @@ void InfoScreens::renderYear(FrameCanvas &c, const Logbook::Year &y, int page, u
             break;
         case 3:
         {
-            centred(c, 15, "New this year", Theme::Soft);
+            // In the logbook's first year everything collected is new:
+            // "since" the day it began says what the counts are.
+            if (y.firstYear && y.firstDate && y.firstDate % 10000 != 101)
+            {
+                dayMonth(y.firstDate, a, sizeof(a));
+                snprintf(b, sizeof(b), "Collected since %s", a);
+                centred(c, 15, b, Theme::Soft);
+            }
+            else centred(c, 15, y.firstYear ? "Collected this year" : "New this year", Theme::Soft);
             const struct { uint16_t n; const char *what; } rows[] = {
                 {y.newAirlines, "airlines"}, {y.newTypes, "aircraft types"}, {y.newAirports, "airports"}, {y.newAirframes, "aircraft"}};
             for (int i = 0; i < 4; ++i)
@@ -1029,7 +1057,7 @@ namespace
         for (int y = top; y < groundY; ++y) c.set(px, y, pole);
         float lift = m.windKt <= 0 ? 0.0f : min(1.0f, m.windKt / 15.0f);
         // Gusts make it lift and fall.
-        if (m.gustKt) lift = min(1.0f, lift + 0.15f * (0.5f + 0.5f * sinf(nowMs / 230.0f)));
+        if (m.gustKt) lift = min(1.0f, lift + 0.15f * (0.5f + 0.5f * sinf((float)(fmod((double)nowMs, 2.0 * M_PI * 230.0) / 230.0))));
         float side = 1;
         if (m.windDir >= 0)
         {
@@ -1037,7 +1065,7 @@ namespace
             side = sinf(to) >= 0 ? 1.0f : -1.0f;
             lift *= max(0.45f, fabsf(sinf(to)));   // blowing towards or away from us: foreshortened
         }
-        const float ang = (1 - lift) * 1.35f + sinf(nowMs / 170.0f) * 0.05f * lift;   // radians below horizontal
+        const float ang = (1 - lift) * 1.35f + sinf((float)(fmod((double)nowMs, 2.0 * M_PI * 170.0) / 170.0)) * 0.05f * lift;   // radians below horizontal
         const float ux = cosf(ang) * side, uy = sinf(ang);
         const Rgb orange = FrameCanvas::scale(Rgb{255, 110, 30}, light), white = FrameCanvas::scale(Rgb{235, 235, 235}, light);
         for (int i = 0; i <= 13; ++i)
@@ -1072,7 +1100,7 @@ namespace
             // From the side the wind comes from towards the middle, moving.
             const float from = m.windDir * (float)M_PI / 180.0f;
             const float dx = sinf(from), dy = -cosf(from);
-            const float shift = fmodf(nowMs / 90.0f, 4.0f);
+            const float shift = ((nowMs % 360UL) / 90.0f);
             for (float i = r + 3 - shift; i > 1; i -= 4)
                 for (float j = 0; j < 2; j += 1)
                     c.set(cx + (int)lroundf(dx * (i - j)), cy + (int)lroundf(dy * (i - j)), kValue);
@@ -1395,7 +1423,7 @@ void InfoScreens::renderGoAroundAlert(FrameCanvas &c, const char *ident, const c
         if (f > drawn) break;
         const float x = 8 + f * 112;
         const float d = x - 46;   // the lowest point, where it went around
-        const float y = 58 - 0.0018f * d * d * (d < 0 ? 1.0f : 2.4f) + (d < 0 ? 0 : 0);
+        const float y = 58 - 0.0018f * d * d * (d < 0 ? 1.0f : 2.4f);
         hx = (int)lroundf(x);
         hy = (int)lroundf(fmaxf(46, fminf(60, y)));
         if (i % 2 == 0) c.set(hx, hy, d < 0 ? Rgb{90, 100, 120} : amber);
@@ -1520,20 +1548,23 @@ void InfoScreens::renderMoodBanner(FrameCanvas &c, uint8_t style, const char *li
         }
         subject = Rgb{255, 220, 120};
     }
-    else
+    const Fonts::Font &big = FrameCanvas::width(Fonts::Large, line2) <= FrameCanvas::W - 4 ? Fonts::Large
+                           : FrameCanvas::width(Fonts::Medium, line2) <= FrameCanvas::W - 4 ? Fonts::Medium : Fonts::Label;
+    if (style != 1 && style != 2 && style != 4 && style != 5 && style != 6)
     {
         // A runway change on the way: a yellow-on-black direction sign.
         title = Rgb{200, 205, 215};
         subject = Rgb{255, 200, 0};
-        const int w = FrameCanvas::width(Fonts::Large, line2) + 14;
+        const int w = min(FrameCanvas::W - 2, FrameCanvas::width(big, line2) + 14);
         const int x0 = (FrameCanvas::W - w) / 2;
         c.fillRect(x0, 25, w, 24, Rgb{255, 200, 0});
         c.fillRect(x0 + 2, 27, w - 4, 20, Rgb{0, 0, 0});
     }
     centred(c, 14, line1, title);
-    const Fonts::Font &big = FrameCanvas::width(Fonts::Large, line2) <= FrameCanvas::W - 4 ? Fonts::Large
-                           : FrameCanvas::width(Fonts::Medium, line2) <= FrameCanvas::W - 4 ? Fonts::Medium : Fonts::Label;
-    centredL(c, 28, line2, subject, big);
+    const int y2 = (style != 1 && style != 2 && style != 4 && style != 5 && style != 6)
+                 ? (&big == &Fonts::Large ? 28 : &big == &Fonts::Medium ? 31 : 33)
+                 : 28;
+    centredL(c, y2, line2, subject, big);
 }
 
 namespace
@@ -1585,7 +1616,6 @@ void InfoScreens::renderRunwayChange(FrameCanvas &c, const char *from, const cha
     const float u = tMs < kFlipAt ? 0 : (tMs > kFlipAt + kFlipMs ? 1 : (float)(tMs - kFlipAt) / kFlipMs);
     const float e = u * u * (3 - 2 * u);   // smoothstep
     const bool flipped = u >= 1;
-    const char *shown = (from && from[0] && u < 0.5f) ? from : to;
 
     // Title, pulsing once the new runway is in.
     const float k = flipped ? 0.6f + 0.4f * sinf(tMs / 160.0f) : 1.0f;
@@ -1593,16 +1623,17 @@ void InfoScreens::renderRunwayChange(FrameCanvas &c, const char *from, const cha
 
     // The tiles: three characters, flipping one after another.
     const int tilesX = 6, tilesY = 16;
+    const size_t toLen = to ? strlen(to) : 0, fromLen = from ? strlen(from) : 0;
     for (int i = 0; i < 3; ++i)
     {
-        const char target = to[i] ? to[i] : ' ', old = from && from[i] ? from[i] : ' ';
+        const char target = (size_t)i < toLen ? to[i] : ' ';
+        const char old    = (size_t)i < fromLen ? from[i] : ' ';
         const uint32_t start = kFlipAt + i * 220, end = start + 700;
         const bool flipping = tMs >= start && tMs < end && target != old;
         const char ch = tMs >= end ? target : (tMs < start ? old : target);
         flapTile(c, tilesX + i * 16, tilesY, ch, tMs >= end ? kValue : kTitle, flipping,
                  (tMs / 60) * 2654435761u + i * 977u);
     }
-    (void)shown;
 
     // A runway from above (north up), the arrivals' end marked by an
     // aircraft coming in, and a windsock blowing downwind.
@@ -1704,7 +1735,7 @@ void InfoScreens::renderHolding(FrameCanvas &c, const HoldTracker::Row *rows, in
         for (int k = 0; k < shown; ++k)
         {
             int px, py;
-            const float p = animMs / 8000.0f + (float)k / shown;
+            const float p = (animMs % 8000UL) / 8000.0f + (float)k / shown;
             for (int t = 3; t >= 1; --t)   // a short fading trail behind each aircraft
             {
                 at(p + 1.0f - t * 0.012f, px, py);

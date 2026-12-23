@@ -38,7 +38,7 @@ void AdsbAggregatorFetcher::closeSecure()
 
 bool AdsbAggregatorFetcher::fetchFrom(int i, const String &url, const char *name, double centerLat,
                                       double centerLon, double radiusKm, std::vector<StateVector> &out,
-                                      bool mayRetry)
+                                      bool mayRetry, bool updatePacing)
 {
     if (_restUntil[i] && (long)(millis() - _restUntil[i]) < 0)
         return false;
@@ -107,14 +107,14 @@ bool AdsbAggregatorFetcher::fetchFrom(int i, const String &url, const char *name
         // more try on a fresh one, rather than resting the service for 30 s.
         http.end();
         closeSecure();
-        return fetchFrom(i, url, name, centerLat, centerLon, radiusKm, out, false);
+        return fetchFrom(i, url, name, centerLat, centerLon, radiusKm, out, false, updatePacing);
     }
     if (code != 200)
     {
         if (code == 429)
         {
-            _restUntil[i] = millis() + kBackoffMs;
-            if (i == 0)
+            _restUntil[i] = (millis() + kBackoffMs) ? (millis() + kBackoffMs) : 1UL;
+            if (i == 0 && updatePacing)
             {
                 const unsigned long base = max(_gapMs, (unsigned long)g_config.local_fetch_interval_seconds * 1000UL);
                 _gapMs  = min(base + 2000UL, 20000UL);
@@ -127,7 +127,7 @@ bool AdsbAggregatorFetcher::fetchFrom(int i, const String &url, const char *name
         {
             // Timeouts and errors too: a short rest, so each fetch doesn't
             // wait out the 6 s timeout before trying the other service.
-            _restUntil[i] = millis() + kErrorRestMs;
+            _restUntil[i] = (millis() + kErrorRestMs) ? (millis() + kErrorRestMs) : 1UL;
             Log.printf("AdsbAggregatorFetcher: %s HTTP %d, resting it for 30 s\n", name, code);
         }
         http.end();
@@ -146,23 +146,38 @@ bool AdsbAggregatorFetcher::fetchFrom(int i, const String &url, const char *name
     ChunkedStream dechunk(body);
     Stream &in = chunked ? static_cast<Stream &>(dechunk) : body;
     const int n = ReadsbParser::parseStream(in, key, centerLat, centerLon, radiusKm, out);
-    if (chunked) dechunk.finish();
-    else if (n >= 0) body.find((char *)"}");   // after the array: flat fields, then the closing brace
-    http.end();
-    if (n < 0)
+    bool keepClean = true;
+    if (chunked)
     {
-        Log.printf("AdsbAggregatorFetcher: %s returned no aircraft list\n", name);
-        if (i == 0) closeSecure();
-        out.clear();
-        return false;
+        dechunk.finish();
+        keepClean = dechunk.done();
     }
-    _lastSource = name;
-    if (i == 0) _primaryOkMs = millis();
-    if (i == 0 && _gapMs && ++_streak >= 20)
+    else if (n >= 0)
     {
-        _gapMs -= min(_gapMs, 500UL);
-        if (_gapMs <= (unsigned long)g_config.local_fetch_interval_seconds * 1000UL) _gapMs = 0;
-        _streak = 0;
+        keepClean = body.find((char *)"}");
+        // Drain any trailing whitespace/bytes if still available; if unsure, drop keep-alive.
+    }
+    http.end();
+    if (n < 0 || !keepClean)
+    {
+        if (i == 0) closeSecure();
+        if (n < 0)
+        {
+            Log.printf("AdsbAggregatorFetcher: %s returned no aircraft list\n", name);
+            out.clear();
+            return false;
+        }
+    }
+    if (updatePacing)
+    {
+        _lastSource = name;
+        if (i == 0) { const unsigned long t = millis(); _primaryOkMs = t ? t : ~0UL; }
+        if (i == 0 && _gapMs && ++_streak >= 20)
+        {
+            _gapMs -= min(_gapMs, 500UL);
+            if (_gapMs <= (unsigned long)g_config.local_fetch_interval_seconds * 1000UL) _gapMs = 0;
+            _streak = 0;
+        }
     }
     return true;
 }
@@ -174,10 +189,7 @@ bool AdsbAggregatorFetcher::fetchArea(double lat, double lon, double radiusKm, s
     const int nm = max(1, (int)ceil(radiusKm / 1.852));
     char url[80];
     snprintf(url, sizeof(url), "https://opendata.adsb.fi/api/v2/lat/%.4f/lon/%.4f/dist/%d", lat, lon, nm);
-    const char *source = _lastSource;
-    const bool ok = fetchFrom(0, String(url), "adsb.fi", lat, lon, radiusKm, out);
-    _lastSource = source;
-    return ok;
+    return fetchFrom(0, String(url), "adsb.fi", lat, lon, radiusKm, out, true, false);
 }
 
 unsigned long AdsbAggregatorFetcher::holdOffMs() const
@@ -192,6 +204,7 @@ bool AdsbAggregatorFetcher::fetchStateVectors(double centerLat, double centerLon
                                               std::vector<StateVector> &outStateVectors)
 {
     _lastSource = "";
+    _lastCarried = false;
     if (!g_config.use_community_feeds)
         return false;
 
@@ -238,8 +251,11 @@ bool AdsbAggregatorFetcher::fetchStateVectors(double centerLat, double centerLon
             if (!isnan(s.velocity) && !isnan(s.heading))
             {
                 const double m = s.velocity * dt, h = s.heading * M_PI / 180.0;
-                s.lat += m * cos(h) / 111320.0;
-                s.lon += m * sin(h) / (111320.0 * cos(s.lat * M_PI / 180.0));
+                s.lat = max(-89.9, min(89.9, s.lat + m * cos(h) / 111320.0));
+                const double cosLat = max(1e-4, cos(s.lat * M_PI / 180.0));
+                s.lon += m * sin(h) / (111320.0 * cosLat);
+                if (s.lon > 180.0) s.lon -= 360.0;
+                else if (s.lon < -180.0) s.lon += 360.0;
             }
             if (!isnan(s.vertical_rate) && !isnan(s.baro_altitude))
                 s.baro_altitude = max(0.0, s.baro_altitude + s.vertical_rate * dt);
@@ -247,6 +263,7 @@ bool AdsbAggregatorFetcher::fetchStateVectors(double centerLat, double centerLon
             s.bearing_deg = computeBearingDeg(centerLat, centerLon, s.lat, s.lon);
         }
         _lastSource = "adsb.fi (carried forward)";
+        _lastCarried = true;
         return true;
     }
 

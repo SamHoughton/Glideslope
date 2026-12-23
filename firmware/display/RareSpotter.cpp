@@ -47,13 +47,17 @@ namespace
 
 void RareSpotter::begin()
 {
+    Storage::Lock lk;
     s_seen.clear();
     File f = LittleFS.open(kLogPath, "r");
     if (f)
     {
+        char buf[32];
         while (f.available())
         {
-            String line = f.readStringUntil('\n');
+            const size_t n = f.readBytesUntil('\n', buf, sizeof(buf) - 1);
+            buf[n] = '\0';
+            String line(buf);
             line.trim();
             if (line.length()) s_seen.insert(line);
         }
@@ -84,10 +88,13 @@ RareSpotter::Reason RareSpotter::check(const FlightInfo &f)
     if (type.length() && s_loaded && s_seen.find(type) == s_seen.end())
     {
         s_seen.insert(type);
-        if (Storage::mayWrite(type.length() + 2, "the type log"))
         {
-            File out = LittleFS.open(kLogPath, "a");
-            if (out) { out.println(type); out.close(); }
+            Storage::Lock lk;
+            if (Storage::mayWrite(type.length() + 2, "the type log"))
+            {
+                File out = LittleFS.open(kLogPath, "a");
+                if (out) { out.println(type); out.close(); }
+            }
         }
         if (r == None) r = FirstSeen;
         Log.printf("RareSpotter: first sighting of %s\n", type.c_str());
@@ -107,6 +114,6 @@ void RareSpotter::banner(Reason r, const FlightInfo &f, char *line1, size_t len1
         case Rare:      snprintf(line1, len1, "RARE SPOT");      snprintf(line2, len2, "%s", pretty); break;
         case Military:  snprintf(line1, len1, "MILITARY");       snprintf(line2, len2, "%s", type.length() ? pretty : f.ident.c_str()); break;
         case FirstSeen: snprintf(line1, len1, "NEW STICKER");    snprintf(line2, len2, "%s", pretty); break;   // 9.1: the sticker book
-        default:        line1[0] = line2[0] = '\0'; break;
+        default:        if (len1) line1[0] = '\0'; if (len2) line2[0] = '\0'; break;
     }
 }

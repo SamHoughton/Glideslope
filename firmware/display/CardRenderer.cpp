@@ -78,7 +78,7 @@ namespace
         if (v < 0 && o + 1 < len) buf[o++] = '-';
         for (int i = 0; i < n && o + 1 < len; ++i)
         {
-            if (i && (n - i) % 3 == 0 && o + 1 < len) buf[o++] = ',';
+            if (i && (n - i) % 3 == 0 && o + 2 < len) buf[o++] = ',';
             buf[o++] = digits[i];
         }
         buf[o] = '\0';
@@ -507,7 +507,7 @@ void CardRenderer::render(FrameCanvas &c, const FlightInfo &f, const ApproachSta
     {
         case ApproachStatus::Approach:
         case ApproachStatus::Landing:
-            statusCol = FrameCanvas::scale(kAmber, 0.55f + 0.45f * sinf(opt.animMs / 230.0f));
+            statusCol = FrameCanvas::scale(kAmber, 0.55f + 0.45f * sinf((float)(fmod((double)opt.animMs, 2.0 * M_PI * 230.0) / 230.0)));
             break;
         case ApproachStatus::Inbound:  statusCol = kAmber; break;
         case ApproachStatus::Departed:

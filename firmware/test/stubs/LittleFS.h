@@ -22,7 +22,7 @@ class File
 {
 public:
     File() = default;
-    File(const std::string &path, bool append) : _path(path), _ok(true)
+    File(const std::string &path, bool append, bool writable = true) : _path(path), _ok(true), _writable(writable)
     {
         if (append) _pos = memFiles().files[_path].size();
     }
@@ -38,7 +38,7 @@ public:
     }
     size_t write(const uint8_t *buf, size_t n)
     {
-        if (!_ok) return 0;
+        if (!_ok || !_writable) return 0;
         std::vector<uint8_t> &d = memFiles().files[_path];
         if (d.size() < _pos + n) d.resize(_pos + n);
         memcpy(d.data() + _pos, buf, n);
@@ -61,12 +61,20 @@ public:
         while (read(&c, 1) == 1 && (char)c != end) out += (char)c;
         return out;
     }
+    size_t readBytesUntil(char end, char *buf, size_t n)
+    {
+        size_t i = 0;
+        uint8_t c;
+        while (i < n && read(&c, 1) == 1 && (char)c != end) buf[i++] = (char)c;
+        return i;
+    }
     void close() { _ok = false; }
 
 private:
     std::string _path;
     size_t      _pos = 0;
     bool        _ok = false;
+    bool        _writable = false;
 };
 
 struct LittleFSStub
@@ -77,7 +85,8 @@ struct LittleFSStub
         const bool exists = f.count(path) > 0;
         if (mode[0] == 'r' && !exists) return File();
         if (mode[0] == 'w') f[path].clear();
-        return File(path, mode[0] == 'a');
+        const bool writable = mode[0] != 'r' || strchr(mode, '+') != nullptr;
+        return File(path, mode[0] == 'a', writable);
     }
     File open(const String &p, const char *m = "r") { return open(p.c_str(), m); }
     bool exists(const char *path) { return memFiles().files.count(path) > 0; }

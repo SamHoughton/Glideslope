@@ -18,6 +18,7 @@ day's count; resets at local midnight.
 #include <Arduino.h>
 #include <vector>
 #include "models/StateVector.h"
+#include "utils/PieceBuffer.h"
 #include "display/LogbookTypes.h"
 
 class DailyStats
@@ -105,9 +106,9 @@ public:
     // Persistence (LittleFS must be mounted). serialise() is quick and is
     // called under the display lock; the file write happens outside it.
     bool dirty() const { return _dirty; }
-    void serialise(std::vector<uint8_t> &out);
+    void serialise(PieceBuffer &out);   // out.ok() is false if memory ran out
     size_t serialisedSize() const;   // exactly what serialise() writes (~7 KB)
-    static bool writeFile(const std::vector<uint8_t> &data);
+    static bool writeFile(const PieceBuffer &data);
     void load();
 
 private:
@@ -143,13 +144,14 @@ private:
     TypeCount *typeSlot(const char *t, bool create);
 
     // Runway rhythm.
+    static constexpr int kMaxRwy = 8;
     uint32_t    _lastArr = 0;          // Unix time of the last arrival
     uint32_t    _gapSum = 0;
     uint16_t    _gapN = 0, _tightSec = 0, _tightMin = 0;
     char        _tightId[8] = "";
     uint16_t    _recent[8] = {};
     uint8_t     _nRecent = 0, _nRwy = 0;
-    RunwayCount _rwy[4] = {};
+    RunwayCount _rwy[kMaxRwy] = {};
     void noteArrival(const StateVector &s, const char *runway);
 
     // Go-around watch: who was on final lately, and how high they were.
@@ -167,9 +169,9 @@ private:
     Spot     _spots[kMaxSpots] = {};
     uint8_t  _nSpots = 0, _spotHead = 0;
     uint16_t _spotsToday = 0;
-    // What serialise() writes for the two above, magic included.
-    static constexpr size_t kExtraSize = 4 + 4 + 4 + 2 + 2 + 2 + 8 + 16 + 1 + 1 + sizeof(RunwayCount) * 4 +
-                                         sizeof(Spot) * kMaxSpots + 1 + 1 + 2;
+    // What serialise() writes for the two above, magic and windiest included.
+    static constexpr size_t kExtraSize = 4 + 4 + 4 + 2 + 2 + 2 + 8 + 16 + 1 + 1 + sizeof(RunwayCount) * kMaxRwy +
+                                         sizeof(Spot) * kMaxSpots + 1 + 1 + 2 + 1;
 
     // The logbook's hand-over.
     Logbook::Day                 _dayDone;

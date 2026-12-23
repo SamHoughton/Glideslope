@@ -16,11 +16,22 @@ public:
     int printf(const char *fmt, ...)
     {
         char buf[512];
-        va_list ap;
+        va_list ap, ap2;
         va_start(ap, fmt);
+        va_copy(ap2, ap);
         const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
         va_end(ap);
-        sent += buf;
+        if (n >= 0 && (size_t)n < sizeof(buf))
+        {
+            sent.append(buf, (size_t)n);
+        }
+        else if (n > 0)
+        {
+            std::string tmp((size_t)n + 1, '\0');
+            vsnprintf(&tmp[0], tmp.size(), fmt, ap2);
+            sent.append(tmp.data(), (size_t)n);
+        }
+        va_end(ap2);
         ++writes;
         return n;
     }

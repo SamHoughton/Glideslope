@@ -11,6 +11,7 @@ Needs the "cryptography" package.
 """
 import os
 import sys
+from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -21,16 +22,22 @@ MAGIC = b'GSSIG1v1'
 
 
 def main():
-    path = sys.argv[1]
+    if len(sys.argv) != 2:
+        sys.exit('usage: sign_firmware.py <firmware.bin>')
+    path = Path(sys.argv[1])
     pem = os.environ.get('GLIDESLOPE_SIGNING_KEY', '').encode()
     if not pem:
         sys.exit('GLIDESLOPE_SIGNING_KEY is not set')
     key = load_pem_private_key(pem, password=None)
-    data = open(path, 'rb').read()
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+        sys.exit('GLIDESLOPE_SIGNING_KEY must be an ECDSA P-256 (SECP256R1) private key')
+    data = path.read_bytes()
     if data.endswith(MAGIC):
         sys.exit(f'{path} is already signed')
     r, s = decode_dss_signature(key.sign(data, ec.ECDSA(hashes.SHA256())))
-    open(path, 'wb').write(data + r.to_bytes(32, 'big') + s.to_bytes(32, 'big') + MAGIC)
+    tmp = path.with_suffix(path.suffix + '.signed.tmp')
+    tmp.write_bytes(data + r.to_bytes(32, 'big') + s.to_bytes(32, 'big') + MAGIC)
+    os.replace(tmp, path)
     print(f'signed {path} ({len(data)} bytes + 72)')
 
 

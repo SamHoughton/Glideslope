@@ -427,11 +427,6 @@ def sheet(path):
         print('no before/after:', e)
     im.save(path)
 
-if __name__ == '__main__':
-    if sys.argv[1:2] == ['sheet']:
-        sheet(sys.argv[2])
-        print('ok')
-
 # ── Firmware tables ────────────────────────────────────────────────────────
 # Kinds in firmware order (AircraftSprites::Kind), then the two hand-drawn ones.
 KINDS = ['A320', 'A321', '737', 'A220', 'E-Jet', 'CRJ', '757', '767', '787', 'A330', 'A350', '777',
@@ -512,6 +507,10 @@ def emit_header(path):
     out.append('}')
     open(path, 'w', encoding='utf-8', newline='\n').write('\n'.join(out) + '\n')
 
-if sys.argv[1:2] == ['emit']:
-    emit_header(sys.argv[2] if len(sys.argv) > 2 else 'firmware/display/SpriteData.h')
-    print('ok')
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['sheet'] and len(sys.argv) > 2:
+        sheet(sys.argv[2])
+        print('ok')
+    elif sys.argv[1:2] == ['emit']:
+        emit_header(sys.argv[2] if len(sys.argv) > 2 else 'firmware/display/SpriteData.h')
+        print('ok')

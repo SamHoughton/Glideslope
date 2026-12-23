@@ -28,6 +28,8 @@ unsigned long g_fakeMillis = 1000;
 #include "utils/Weather.h"
 #include "utils/Airframes.h"
 #include "utils/Storage.h"
+#include "utils/ChunkedStream.h"
+#include "config/Countries.h"
 #include "adapters/ReadsbParser.h"
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -739,6 +741,18 @@ void test_logbook()
     TEST_ASSERT_EQUAL(2, y.goArounds);                // one each day (d2 is a copy of d1)
     TEST_ASSERT_EQUAL(64, y.tightest);
     TEST_ASSERT_EQUAL(2, y.newAirlines);
+    // What the year covers (9.2.2): begun on 20 October, in the logbook's
+    // first year; then a day after two the board was off.
+    TEST_ASSERT_EQUAL(20261020, (int)y.firstDate);
+    TEST_ASSERT_EQUAL(0, y.missingDays);
+    TEST_ASSERT_TRUE(y.firstYear);
+    Logbook::Day d3 = d1;
+    d3.date = 20261024;
+    Logbook::addDay(d3, t1, l1, sizeof(l1), l2, sizeof(l2));
+    TEST_ASSERT_TRUE(Logbook::year(2026, y));
+    TEST_ASSERT_EQUAL(3, y.days);
+    TEST_ASSERT_EQUAL(20261020, (int)y.firstDate);
+    TEST_ASSERT_EQUAL(2, y.missingDays);
     TEST_ASSERT_FALSE(Logbook::year(2025, y));
     LittleFS.wipe();
 }
@@ -1052,7 +1066,7 @@ void test_seen_log()
         TEST_ASSERT_TRUE(SeenLog::visit(m, a * 7919, (uint16_t)(2500 + a / 100), before));
     // 2 Jan 2020 is day 1.
     struct tm t = {};
-    t.tm_year = 120; t.tm_mon = 0; t.tm_mday = 2; t.tm_hour = 12;
+    t.tm_year = 120; t.tm_mon = 0; t.tm_mday = 2; t.tm_hour = 12; t.tm_isdst = -1;
     TEST_ASSERT_EQUAL(1, SeenLog::dayNumber(mktime(&t)));
 }
 
@@ -1107,6 +1121,247 @@ void test_http_request()
     }
 }
 
+void test_short_city_and_chile_dst()
+{
+    // Tight output buffers must never read/write past outLen - 1.
+    char tiny[5];
+    TEST_ASSERT_TRUE(Airports::shortCity("JFK", 10, tiny, sizeof(tiny)));
+    TEST_ASSERT_EQUAL_STRING("New", tiny);
+    TEST_ASSERT_TRUE(Airports::shortCity("SFO", 10, tiny, sizeof(tiny)));
+    TEST_ASSERT_EQUAL_STRING("San", tiny);
+    char one[1];
+    TEST_ASSERT_FALSE(Airports::shortCity("JFK", 10, one, sizeof(one)));
+
+    // Out-of-bounds index check on Airports::position.
+    float lat = 1.0f, lon = 1.0f;
+    Airports::position(-1, lat, lon);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, lat);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, lon);
+    lat = 1.0f; lon = 1.0f;
+    Airports::position(999999, lat, lon);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, lat);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, lon);
+
+    // Chile ('S' DST): summer in January (-3h = -180m), winter in July (-4h = -240m).
+    Airports::Place scl;
+    TEST_ASSERT_TRUE(Airports::byIata("SCL", scl));
+    const time_t jan = 1798761600;   // 1 Jan 2027 00:00 UTC (summer in Chile)
+    const time_t jul = 1783728000;   // 11 Jul 2026 00:00 UTC (winter in Chile)
+    TEST_ASSERT_EQUAL_INT(-180, Airports::utcOffsetMinutes(scl, jan));
+    TEST_ASSERT_EQUAL_INT(-240, Airports::utcOffsetMinutes(scl, jul));
+}
+
+void test_piece_buffer()
+{
+    // Uneven appends across the piece boundaries come out as they went in.
+    PieceBuffer b;
+    std::vector<uint8_t> want;
+    for (int i = 0; want.size() < 5000; ++i)
+    {
+        uint8_t chunk[77];
+        for (uint8_t &x : chunk) x = (uint8_t)(i * 31 + (&x - chunk));
+        b.append(chunk, sizeof(chunk));
+        want.insert(want.end(), chunk, chunk + sizeof(chunk));
+    }
+    LittleFS.wipe();
+    File f = LittleFS.open("/pieces", "w");
+    TEST_ASSERT_TRUE(b.writeTo(f));
+    f.close();
+    TEST_ASSERT_TRUE(memFiles().files["/pieces"] == want);
+    // Past its room it fails whole, and a clear makes it usable again.
+    std::vector<uint8_t> big(PieceBuffer::kPiece * PieceBuffer::kPieces + 1);
+    b.clear();
+    b.append(big.data(), big.size());
+    TEST_ASSERT_FALSE(b.ok());
+    TEST_ASSERT_EQUAL(0, b.size());
+    TEST_ASSERT_FALSE(DailyStats::writeFile(b));
+    b.clear();
+    b.append("x", 1);
+    TEST_ASSERT_TRUE(b.ok());
+    LittleFS.wipe();
+}
+
+void test_daily_stats_hardening()
+{
+    LittleFS.wipe();
+    static DailyStats s;
+    s = DailyStats();
+    // 8 runways and windiest landing persist across serialise/load (GSS8).
+    std::vector<StateVector> v(1);
+    v[0] = onFinal("aa1", "27L", 3);
+    s.noteTraffic(v);
+    s.noteCrosswind(34);
+    TEST_ASSERT_EQUAL(34, s.windiest());
+    DailyStats::RunwayCount rw[8];
+    TEST_ASSERT_EQUAL(0, s.runways(rw, 0));
+    TEST_ASSERT_EQUAL(0, s.runways(nullptr, 4));
+    PieceBuffer pieces;
+    s.serialise(pieces);
+    TEST_ASSERT_TRUE(pieces.ok());
+    TEST_ASSERT_FALSE(s.dirty());
+    TEST_ASSERT_EQUAL(s.serialisedSize(), pieces.size());
+    TEST_ASSERT_TRUE(pieces.size() > PieceBuffer::kPiece);   // more than one piece
+    TEST_ASSERT_TRUE(DailyStats::writeFile(pieces));
+    const std::vector<uint8_t> blob = memFiles().files["/stats.bin"];
+    TEST_ASSERT_EQUAL(pieces.size(), blob.size());
+
+    static DailyStats loaded;
+    loaded = DailyStats();
+    loaded.load();
+    TEST_ASSERT_EQUAL(1, loaded.arrivals());
+    TEST_ASSERT_EQUAL(34, loaded.windiest());
+
+    // Corrupt all-non-zero _seen table must be rejected on load without hanging.
+    std::vector<uint8_t> corrupt = blob;
+    // _seen sits right after the DailyStats header fields; fill the entire core
+    // table area (past the 12-byte header) with non-zero bytes and check load resets cleanly.
+    for (size_t i = 32; i < std::min<size_t>(corrupt.size(), 9000); ++i) corrupt[i] = 0x5A;
+    File cf = LittleFS.open("/stats.bin", "w");
+    cf.write(corrupt.data(), corrupt.size());
+    cf.close();
+    static DailyStats fromCorrupt;
+    fromCorrupt = DailyStats();
+    fromCorrupt.load();
+    // Subsequent noteTraffic must terminate immediately (no infinite probe loop).
+    fromCorrupt.noteTraffic(v);
+    TEST_ASSERT_TRUE(fromCorrupt.arrivals() >= 1);
+
+    // Crosswind kind must render as "crosswind", not "other", in Logbook CSV.
+    LittleFS.wipe();
+    Logbook::begin();
+    Logbook::Event ev;
+    ev.at = 1792350900; ev.kind = DailyStats::Crosswind;
+    strlcpy(ev.ident, "BA311", sizeof(ev.ident)); strlcpy(ev.what, "31kt 27L", sizeof(ev.what));
+    Logbook::addEvent(ev);
+    WiFiClient cli;
+    Logbook::writeEventsCsv(cli);
+    TEST_ASSERT_TRUE(cli.sent.find(",crosswind,BA311,31kt 27L") != std::string::npos);
+    LittleFS.wipe();
+}
+
+void test_chunked_stream()
+{
+    StringStream valid("5\r\nHello\r\n6;ext=1\r\n World\r\n0\r\n\r\n");
+    ChunkedStream cs(valid);
+    char buf[32] = {};
+    const size_t n = cs.readBytes(buf, sizeof(buf) - 1);
+    buf[n] = '\0';
+    TEST_ASSERT_EQUAL_STRING("Hello World", buf);
+    TEST_ASSERT_TRUE(cs.done());
+
+    // Malformed non-hex chunk size must fail (done() == false) instead of silently succeeding.
+    StringStream bad("ZZZ\r\nabc\r\n0\r\n\r\n");
+    ChunkedStream cbad(bad);
+    TEST_ASSERT_EQUAL(-1, cbad.read());
+    TEST_ASSERT_FALSE(cbad.done());
+
+    // Runaway line without CR/LF must fail cleanly at the cap.
+    std::string runaway(400, 'A');
+    StringStream rstream(runaway);
+    ChunkedStream crun(rstream);
+    TEST_ASSERT_EQUAL(-1, crun.read());
+    TEST_ASSERT_FALSE(crun.done());
+}
+
+void test_weather_fixes()
+{
+    // Long METAR (>111 chars) with TEMPO/BECMG and RMK must not overwrite main wind/vis/temp.
+    Metar m;
+    const char *longMetar =
+        "METAR EGLL 151720Z AUTO 25012KT 9999 FEW035 SCT048 14/09 Q1018 "
+        "TEMPO 02035G50KT 0400 +TSRA 02/02 RMK AO2 SLP220 T01400090 05/04";
+    TEST_ASSERT_TRUE(Weather::parse(longMetar, m));
+    TEST_ASSERT_EQUAL(250, m.windDir);
+    TEST_ASSERT_EQUAL(12, m.windKt);
+    TEST_ASSERT_EQUAL(9999, m.visM);
+    TEST_ASSERT_EQUAL(14, m.tempC);
+    TEST_ASSERT_EQUAL(1018, m.qnh);
+
+    // MPS wind conversion (~10 m/s -> 19 kt), directional metric vis (9999NDV), BCFG.
+    Metar m2;
+    TEST_ASSERT_TRUE(Weather::parse("METAR UUEE 151700Z 18010MPS 9999NDV BCFG M02/M04 Q1012 NOSIG", m2));
+    TEST_ASSERT_EQUAL(180, m2.windDir);
+    TEST_ASSERT_INT_WITHIN(1, 19, m2.windKt);
+    TEST_ASSERT_EQUAL(9999, m2.visM);
+    TEST_ASSERT_EQUAL_STRING("BCFG", m2.wx);
+    TEST_ASSERT_EQUAL(-2, m2.tempC);
+}
+
+void test_spotter_and_holds_fixes()
+{
+    // CRLF and tab delimiters in watchlist.
+    StateVector s;
+    s.icao24 = "43c6f1"; s.callsign = "RRR6754"; s.registration = "ZZ336"; s.aircraft_type = "A332";
+    char matched[16];
+    TEST_ASSERT_TRUE(Spotter::watchMatch("G-CIVA\r\n\tRRR*\r\nB74*", s, matched, sizeof(matched)));
+    TEST_ASSERT_EQUAL_STRING("RRR*", matched);
+
+    // Separate cooldowns: an overhead pass must not silence a watchlist hit for the same aircraft.
+    Spotter::reset();
+    Spotter::Settings cfg;
+    cfg.home_lat = 51.50; cfg.home_lon = -0.10; cfg.overhead_km = 2.0f;
+    std::vector<StateVector> v{at("aaa009", 51.50, -0.10, 0, 0.5, 30000, 450, 90, 0)};
+    v[0].aircraft_type = "B744";
+    Spotter::Event e;
+    TEST_ASSERT_TRUE(Spotter::check(v, cfg, 1000, e));
+    TEST_ASSERT_FALSE(e.watch);
+    cfg.watchlist = "B74*";
+    TEST_ASSERT_TRUE(Spotter::check(v, cfg, 5000, e));
+    TEST_ASSERT_TRUE(e.watch);
+
+    // HoldTracker with 6 holds: forget window scales beyond 3*60s=180s.
+    Airport saved = g_airport;
+    g_airport.holdCount = 6;
+    for (int i = 0; i < 6; ++i)
+    {
+        snprintf(g_airport.holds[i].name, sizeof(g_airport.holds[i].name), "H%d", i);
+        g_airport.holds[i].lat = 51.5 + i * 0.1;
+        g_airport.holds[i].lon = -0.5;
+    }
+    HoldTracker ht;
+    std::vector<StateVector> hs{at("ccc111", 51.5, -0.5, 0, 0, 9000, 220, 90, 0)};
+    ht.noteStack(0, hs, 10000);
+    // Second poll 360 s later (6 holds * 60 s cycle): previously dropped at 200 s, now retained.
+    ht.noteStack(0, hs, 10000 + 360000UL);
+    TEST_ASSERT_EQUAL(1, ht.total(10000 + 360000UL));
+    g_airport = saved;
+}
+
+void test_pack_readsb_and_countries_fixes()
+{
+    // AirportPack: elev/ta parsing and rejection of bad chars or NaN/OOB coords.
+    Airport a;
+    String err;
+    TEST_ASSERT_TRUE(AirportPack::parseHeader(
+        R"({"v":1,"icao":"KDEN","iata":"DEN","name":"DENVER","lat":39.856,"lon":-104.674,"elev":5434,)"
+        R"("runways":[{"n":"16L","lat":39.89,"lon":-104.68,"crs":171.0}],)"
+        R"("map":{"n":39.95,"s":39.75,"w":-104.8,"e":-104.5}})", a, err));
+    TEST_ASSERT_EQUAL(5434, a.elevFt);
+    TEST_ASSERT_EQUAL(18000, a.transAltFt);   // K* US default transition altitude
+
+    // Reject HTML/quotes in ICAO or runway name, and out-of-range coordinates.
+    TEST_ASSERT_FALSE(AirportPack::parseHeader(
+        R"({"v":1,"icao":"EG\"L","name":"BAD","lat":51.4,"lon":-0.4,"runways":[{"n":"27L","lat":51.4,"lon":-0.4,"crs":270}],"map":{"n":51.5,"s":51.3,"w":-0.5,"e":-0.3}})", a, err));
+    TEST_ASSERT_FALSE(AirportPack::parseHeader(
+        R"({"v":1,"icao":"EGLL","name":"BAD","lat":99.0,"lon":-0.4,"runways":[{"n":"27L","lat":51.4,"lon":-0.4,"crs":270}],"map":{"n":51.5,"s":51.3,"w":-0.5,"e":-0.3}})", a, err));
+
+    // ReadsbParser: optional whitespace around ':' and '[', and truncated array returns -1.
+    std::vector<StateVector> out;
+    StringStream spaced(R"({ "ac" : [ {"hex":"406f79","lat":51.47,"lon":-0.45,"alt_baro":1500,"seen_pos":1} ] })");
+    TEST_ASSERT_EQUAL(1, ReadsbParser::parseStream(spaced, "ac", kLat, kLon, 20, out));
+    StringStream trunc(R"({"ac":[{"hex":"406f79","lat":51.47,"lon":-0.45,"alt_baro":1500,"seen_pos":1})");
+    TEST_ASSERT_EQUAL(-1, ReadsbParser::parseStream(trunc, "ac", kLat, kLon, 20, out));
+
+    // Countries: case-insensitive ICAO lookup.
+    char isoUp[3] = "", isoLo[3] = "";
+    const char *nameUp = nullptr, *nameLo = nullptr;
+    TEST_ASSERT_TRUE(Countries::of("EGLL", isoUp, &nameUp));
+    TEST_ASSERT_TRUE(Countries::of("egll", isoLo, &nameLo));
+    TEST_ASSERT_EQUAL_STRING(isoUp, isoLo);
+    TEST_ASSERT_EQUAL_STRING("GB", isoLo);
+    TEST_ASSERT_EQUAL_STRING(nameUp, nameLo);
+}
+
 int main(int, char **)
 {
     UNITY_BEGIN();
@@ -1144,6 +1399,13 @@ int main(int, char **)
     RUN_TEST(test_storage_floor);
     RUN_TEST(test_airframes_files);
     RUN_TEST(test_airframes_move);
+    RUN_TEST(test_short_city_and_chile_dst);
+    RUN_TEST(test_piece_buffer);
+    RUN_TEST(test_daily_stats_hardening);
+    RUN_TEST(test_chunked_stream);
+    RUN_TEST(test_weather_fixes);
+    RUN_TEST(test_spotter_and_holds_fixes);
+    RUN_TEST(test_pack_readsb_and_countries_fixes);
     RUN_TEST(test_airframe_counts);
     return UNITY_END();
 }

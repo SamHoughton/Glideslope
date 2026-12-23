@@ -89,6 +89,6 @@ const char *AirlineNames::of(const char *iata)
 {
     if (!iata) return nullptr;
     for (const Row &r : kRows)
-        if (!strcmp(r.iata, iata)) return r.name;
+        if (!strcasecmp(r.iata, iata)) return r.name;
     return nullptr;
 }

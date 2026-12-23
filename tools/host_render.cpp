@@ -122,6 +122,16 @@ int main(int argc, char **argv)
         y.goArounds = 46; y.rares = 31; y.newAirlines = 74; y.newTypes = 38; y.newAirports = 162; y.newAirframes = 3114;
         strcpy(y.topReg, "G-EUYB"); strcpy(y.topType, "A320"); y.topDays = 61;
         for (int p = 0; p < 5; ++p) { InfoScreens::renderYear(c, y, p, 3000); save(c, (std::string("year_") + char('0' + p)).c_str()); }
+        // A board's first year, begun on 23 October and off for a fortnight
+        // (9.2.2): the pages say what the figures cover.
+        y.days = 49; y.arrivals = 29010; y.departures = 28890;
+        y.firstDate = 20261023; y.missingDays = 15; y.firstYear = true;
+        y.newAirlines = 108; y.newTypes = 66; y.newAirports = 238; y.newAirframes = 7158;
+        InfoScreens::renderYear(c, y, 0, 3000); save(c, "year_since_0");
+        InfoScreens::renderYear(c, y, 3, 3000); save(c, "year_since_3");
+        // Logged from 1 January with gaps: the days it covers.
+        y.firstDate = 20260101; y.firstYear = false; y.days = 340; y.missingDays = 16;
+        InfoScreens::renderYear(c, y, 0, 3000); save(c, "year_gaps_0");
     }
 
     const time_t evening = 1792281600 + 19 * 3600 + 48 * 60;   // 18 Oct 2026, 19:48 UTC
@@ -183,11 +193,14 @@ int main(int argc, char **argv)
         FrameBmp bmp(c);
         const std::string path = g_out + "/alert_picture.bmp";
         FILE *f = fopen(path.c_str(), "wb");
-        char buf[700];
-        size_t n, total = 0;
-        while ((n = bmp.readBytes(buf, sizeof(buf))) > 0) { fwrite(buf, 1, n, f); total += n; }
-        fclose(f);
-        printf("%s (%u bytes, expected %u)\n", path.c_str(), (unsigned)total, (unsigned)bmp.size());
+        if (f)
+        {
+            char buf[700];
+            size_t n, total = 0;
+            while ((n = bmp.readBytes(buf, sizeof(buf))) > 0) { fwrite(buf, 1, n, f); total += n; }
+            fclose(f);
+            printf("%s (%u bytes, expected %u)\n", path.c_str(), (unsigned)total, (unsigned)bmp.size());
+        }
     }
 #endif
     // For the README: the fictional GS101 in Glideslope's amber.
@@ -216,32 +229,35 @@ int main(int argc, char **argv)
         for (std::string l; std::getline(in, l);) lines.push_back(l);
         static TrafficTracker traffic;
         unsigned long ms = 1000;
-        const size_t last = 108 < lines.size() ? 108 : lines.size() - 1;
-        for (size_t i = last >= 20 ? last - 20 : 0; i <= last; ++i, ms += 10000)
+        if (!lines.empty())
         {
-            StringStream ss(lines[i].c_str());
-            std::vector<StateVector> states;
-            ReadsbParser::parseStream(ss, "ac", 51.47, -0.4543, 30, states);
-            std::vector<TrafficPoint> pts;
-            for (const StateVector &sv : states)
+            const size_t last = 108 < lines.size() ? 108 : lines.size() - 1;
+            for (size_t i = last >= 20 ? last - 20 : 0; i <= last; ++i, ms += 10000)
             {
-                TrafficPoint tp;
-                tp.id = (uint32_t)strtoul(sv.icao24.c_str(), nullptr, 16);
-                tp.lat = sv.lat; tp.lon = sv.lon; tp.heading = sv.heading;
-                tp.gsKt = sv.velocity * 1.94384;
-                tp.altFt = sv.baro_altitude * 3.28084;
-                String cs = sv.callsign; cs.trim();
-                char icao[4] = {0};
-                strncpy(icao, cs.c_str(), 3);
-                const char *iata = cs.length() > 3 ? airlineIata(icao) : nullptr;
-                const std::string label = iata ? std::string(iata) + (cs.c_str() + 3) : std::string(cs.c_str());
-                strncpy(tp.label, label.c_str(), sizeof(tp.label) - 1);
-                strncpy(tp.type, sv.aircraft_type.c_str(), sizeof(tp.type) - 1);
-                tp.size = AircraftSprites::sizeClass(tp.type);
-                tp.colour = AircraftSprites::airlineColour(icao);
-                pts.push_back(tp);
+                StringStream ss(lines[i].c_str());
+                std::vector<StateVector> states;
+                ReadsbParser::parseStream(ss, "ac", 51.47, -0.4543, 30, states);
+                std::vector<TrafficPoint> pts;
+                for (const StateVector &sv : states)
+                {
+                    TrafficPoint tp;
+                    tp.id = (uint32_t)strtoul(sv.icao24.c_str(), nullptr, 16);
+                    tp.lat = sv.lat; tp.lon = sv.lon; tp.heading = sv.heading;
+                    tp.gsKt = sv.velocity * 1.94384;
+                    tp.altFt = sv.baro_altitude * 3.28084;
+                    String cs = sv.callsign; cs.trim();
+                    char icao[4] = {0};
+                    strncpy(icao, cs.c_str(), 3);
+                    const char *iata = cs.length() > 3 ? airlineIata(icao) : nullptr;
+                    const std::string label = iata ? std::string(iata) + (cs.c_str() + 3) : std::string(cs.c_str());
+                    strncpy(tp.label, label.c_str(), sizeof(tp.label) - 1);
+                    strncpy(tp.type, sv.aircraft_type.c_str(), sizeof(tp.type) - 1);
+                    tp.size = AircraftSprites::sizeClass(tp.type);
+                    tp.colour = AircraftSprites::airlineColour(icao);
+                    pts.push_back(tp);
+                }
+                traffic.update(pts, ms);
             }
-            traffic.update(pts, ms);
         }
         for (int k = 0; k < 3; ++k)
         {

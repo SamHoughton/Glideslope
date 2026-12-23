@@ -97,7 +97,10 @@ private:
     // and shown on the panel on request.
     char _token[10] = "";
     unsigned long _tokenShownMs = 0;
+    uint8_t _authFails = 0;
+    unsigned long _authLockUntilMs = 0;
     void loadToken();
+    bool tokenMatches(const String &supplied) const;
     static String header(const String &raw, const char *name);
     static bool hostAllowed(const String &host);
     static bool needsToken(const String &path);
@@ -114,7 +117,7 @@ private:
 
     // Route handlers
     void handleRoot(WiFiClient &c, bool cached);
-    void handleGetConfig(WiFiClient &c);
+    void handleGetConfig(WiFiClient &c, bool authed);
     void handlePostConfig(WiFiClient &c, const Req &r);
     void handleResetConfig(WiFiClient &c);
     void handleRestart(WiFiClient &c);

@@ -23,8 +23,7 @@ bool FlightWallFetcher::httpGetJson(const String &url, String &outPayload)
     http.setTimeout(8000);  // 8 s — prevents hangs on CDN timeouts
     http.addHeader("Accept", "application/json");
 
-    int code;
-    { NetBusy busy; code = http.GET(); }
+    int code = http.GET();
     if (code != 200)
     {
         http.end();

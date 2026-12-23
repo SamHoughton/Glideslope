@@ -120,6 +120,7 @@ extern RuntimeConfig g_config;
 extern volatile uint32_t g_configSeq;
 void configCommit(const RuntimeConfig &next);
 RuntimeConfig configSnapshot();
+void configSnapshot(RuntimeConfig &out);
 
 // Load saved values from NVS into g_config.
 // Falls back to compile-time defaults (UserConfiguration.h) for any key that

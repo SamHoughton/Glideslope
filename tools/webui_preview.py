@@ -222,15 +222,27 @@ class Handler(BaseHTTPRequestHandler):
         elif p == '/api/traffic':    self.send(TRAFFIC)
         elif p == '/api/frame':      self.send(rle(self.frame) if 'z=1' in self.path else self.frame, 'application/octet-stream')
         elif p == '/api/log':        self.send({'cursor': len(LOG), 'lines': LOG if 'cursor=0' in self.path else []})
-        elif p.startswith('/packs/') and (ROOT / p.lstrip('/')).is_file():
+        elif p.startswith('/packs/'):
             # The repo's packs/, for trying the airport picker locally
             # (in the browser console: PACKS='/packs/' then reload the list).
-            self.send((ROOT / p.lstrip('/')).read_bytes(),
-                      'application/json' if p.endswith('.json') else 'application/octet-stream')
+            packs_root = (ROOT / 'packs').resolve()
+            target = (ROOT / p.lstrip('/')).resolve()
+            if target.is_relative_to(packs_root) and target.is_file():
+                self.send(target.read_bytes(),
+                          'application/json' if target.suffix == '.json' else 'application/octet-stream')
+            else:
+                self.send_error(404)
         else:                        self.send_error(404)
 
     def do_POST(self):
-        n = int(self.headers.get('Content-Length') or 0)
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            self.send_error(400)
+            return
+        if n < 0 or n > 1_048_576:
+            self.send_error(413 if n > 1_048_576 else 400)
+            return
         body = self.rfile.read(n) if n else b''
         if self.path == '/api/airport':
             head = body.split(b'\n', 1)[0]

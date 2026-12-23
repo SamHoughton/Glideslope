@@ -7,7 +7,7 @@ web page (`firmware.bin`) keep your settings. Release files are on the
 There is no 3.0: the features planned for it (living sky, holding stacks,
 phone alerts) were finished alongside 4.0's and shipped together as 4.0.0.
 
-## Unreleased
+## 9.2.2 (23 Dec 2026)
 
 **Faster web page**
 - The page asks the board for one thing at a time, and for what you are
@@ -33,6 +33,29 @@ phone alerts) were finished alongside 4.0's and shipped together as 4.0.0.
 - `tools/webui_preview.py --board-like` serves the page the way the board
   does (one request at a time, 150 ms each by default, board-sized
   collections), for measuring.
+
+**Fixes**
+- The year pages (26 December to 2 January) say what they cover. A board
+  that began logging part-way through the year said "2026 at Heathrow" over
+  a total from late October, and "New this year" over everything it had
+  ever collected. Now the movements read "on 49 days since 23 Oct" (or
+  "on the 340 days logged" when it was off for a while), and in the
+  logbook's first year the collection page reads "Collected since 23 Oct".
+- The day's tally is saved in 1 KB pieces. It needed about 11 KB in one
+  block, which the memory often lacks after days of running, so a self-heal
+  restart could lose the latest counts.
+- An altitude is corrected to the airport's pressure once, not again each
+  time a position is carried forward between fetches.
+- The web page starts when Wi-Fi comes up after the board does (a router
+  slower to start after a power cut).
+- A logo you replace shows in the sticker book straight away, in the browser
+  you sent it from.
+
+**Hardening**
+- The flash stores, settings and requests between tasks are locked; web
+  requests are bounded in size and time; wrong codes are slowed down; the
+  page is sent with a content security policy; a one-tap update must carry
+  the version asked for.
 
 ## 9.2.1 (11 Nov 2026)
 

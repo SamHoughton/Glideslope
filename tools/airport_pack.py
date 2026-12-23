@@ -63,7 +63,9 @@ def fetch(url, cache_name=None, data=None):
         body = r.read()
     if cache_name:
         CACHE.mkdir(exist_ok=True)
-        path.write_bytes(body)
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_bytes(body)
+        tmp.replace(path)
     return body
 
 
@@ -89,8 +91,9 @@ def bearing(lat1, lon1, lat2, lon2):
 
 def move(lat, lon, course, metres):
     c = math.radians(course)
+    cos_lat = max(0.05, math.cos(math.radians(lat)))
     return (lat + metres * math.cos(c) / 111320.0,
-            lon + metres * math.sin(c) / (111320.0 * math.cos(math.radians(lat))))
+            lon + metres * math.sin(c) / (111320.0 * cos_lat))
 
 
 NAME_MAX = 16
@@ -445,6 +448,8 @@ def build(icao, tz_name=None, name=None, center=None, out='.', preview=True, fir
             tz_name = TimezoneFinder().timezone_at(lat=lat, lng=lon)
         except ImportError:
             raise ValueError('give the time zone with --tz (e.g. --tz Europe/London), or pip install timezonefinder')
+        if not tz_name:
+            raise ValueError(f'could not determine time zone for {icao} ({lat}, {lon}); pass --tz explicitly')
     tz = posix_tz(tz_name)
 
     ends = runway_ends(icao)
@@ -452,8 +457,11 @@ def build(icao, tz_name=None, name=None, center=None, out='.', preview=True, fir
         raise ValueError(f'no runways for {icao} in OurAirports')
 
     clat, clon = center if center else (lat, lon)
-    lon_span = LAT_SPAN * 2 / math.cos(math.radians(clat))   # 2:1 map with square pixels
-    bbox = (clat + LAT_SPAN / 2, clat - LAT_SPAN / 2, clon - lon_span / 2, clon + lon_span / 2)
+    if not (math.isfinite(clat) and math.isfinite(clon) and -85.0 <= clat <= 85.0 and -180.0 <= clon <= 180.0):
+        raise ValueError(f'invalid map centre: {clat}, {clon}')
+    lon_span = LAT_SPAN * 2 / max(0.1, math.cos(math.radians(clat)))   # 2:1 map with square pixels
+    bbox = (min(89.9, clat + LAT_SPAN / 2), max(-89.9, clat - LAT_SPAN / 2),
+            max(-180.0, clon - lon_span / 2), min(180.0, clon + lon_span / 2))
     print(f'{icao} {name}: {len(ends)} runway ends, tz {tz_name} -> {tz}')
     grid = render_map(overpass(bbox[1], bbox[2], bbox[0], bbox[3]), bbox, ends)
     if firmware_map:
@@ -461,6 +469,7 @@ def build(icao, tz_name=None, name=None, center=None, out='.', preview=True, fir
         target.write_text(firmware_map_header(grid, bbox), encoding='utf-8')
         print('wrote', target)
 
+    elev = fnum(apt.get('elevation_ft'))
     header = {
         'v': 1, 'icao': icao, 'iata': iata, 'name': name,
         'lat': round(lat, 5), 'lon': round(lon, 5), 'tz': tz,
@@ -469,6 +478,8 @@ def build(icao, tz_name=None, name=None, center=None, out='.', preview=True, fir
         'runways': [{k: r[k] for k in ('n', 'lat', 'lon', 'crs')} for r in ends],
         'map': {'n': round(bbox[0], 5), 's': round(bbox[1], 5), 'w': round(bbox[2], 5), 'e': round(bbox[3], 5)},
     }
+    if elev is not None and math.isfinite(elev):
+        header['elev'] = int(round(elev))
     packed = bytearray()
     for y in range(H):
         for x in range(0, W, 2):
@@ -504,7 +515,15 @@ def main():
                     help="also write the map as Heathrow's built-in one (firmware/display/MapBase.h); "
                          'use with EGLL --center 51.475,-0.369')
     a = ap.parse_args()
-    center = tuple(float(v) for v in a.center.split(',')) if a.center else None
+    center = None
+    if a.center:
+        parts = a.center.split(',')
+        if len(parts) != 2:
+            sys.exit('--center must be lat,lon')
+        try:
+            center = (float(parts[0]), float(parts[1]))
+        except ValueError:
+            sys.exit('--center must be numeric lat,lon')
     try:
         info = build(a.icao, a.tz, a.name, center, a.out or '.', firmware_map=a.firmware_map)
     except ValueError as e:

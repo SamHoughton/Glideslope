@@ -40,7 +40,7 @@ void NeoMatrixDisplay::startShowcase(unsigned long now)
     _hasCurrent = true;
     _inTransition = true;
     _transStartMs = now;
-    _path = FlyAcross::pathFor(f.heading, f.vertical_rate, g_config.screen_facing);
+    _path = FlyAcross::pathFor(f.heading, f.vertical_rate, _cfg.screen_facing);
     _showcaseActive = true;
     _showcaseStartMs = now;
     _showcaseStep = 0;
@@ -53,18 +53,25 @@ void NeoMatrixDisplay::startShowcase(unsigned long now)
 void NeoMatrixDisplay::stepShowcase(unsigned long now)
 {
     const uint32_t t = now - _showcaseStartMs;
+    auto setPreview = [&](uint8_t which, unsigned long dur) {
+        const unsigned long until = dur ? nonZeroDeadline(now, dur) : 0;
+        portENTER_CRITICAL(&s_ipcMux);
+        s_screenPreviewUntil = until;
+        s_screenPreview = which;
+        portEXIT_CRITICAL(&s_ipcMux);
+    };
     switch (_showcaseStep)
     {
         case 0: if (t >= 9000)  { startLanding(now, false); ++_showcaseStep; } break;
-        case 1: if (t >= 15500) { noteGlobe(_current); s_screenPreviewUntil = now + 5000; s_screenPreview = 6; ++_showcaseStep; } break;
-        case 2: if (t >= 20500) { s_screenPreview = 0; s_mapPreviewUntil = now + 5000; ++_showcaseStep; } break;
-        case 3: if (t >= 25500) { s_mapPreviewUntil = 0; s_screenPreviewUntil = now + 5000; s_screenPreview = 3; ++_showcaseStep; } break;
-        case 4: if (t >= 30500) { s_screenPreviewUntil = now + 5000; s_screenPreview = 4; ++_showcaseStep; } break;
-        case 5: if (t >= 35500) { s_screenPreviewUntil = now + 4500; s_screenPreview = 1; ++_showcaseStep; } break;
-        case 6: if (t >= 40000) { s_screenPreviewUntil = now + 4500; s_screenPreview = 5; ++_showcaseStep; } break;
+        case 1: if (t >= 15500) { noteGlobe(_current, now); setPreview(6, 5000); ++_showcaseStep; } break;
+        case 2: if (t >= 20500) { setPreview(0, 0); s_mapPreviewUntil = nonZeroDeadline(now, 5000); ++_showcaseStep; } break;
+        case 3: if (t >= 25500) { s_mapPreviewUntil = 0; setPreview(3, 5000); ++_showcaseStep; } break;
+        case 4: if (t >= 30500) { setPreview(4, 5000); ++_showcaseStep; } break;
+        case 5: if (t >= 35500) { setPreview(1, 4500); ++_showcaseStep; } break;
+        case 6: if (t >= 40000) { setPreview(5, 4500); ++_showcaseStep; } break;
         case 7: if (t >= 44500)
                 {
-                    s_screenPreview = 0;
+                    setPreview(0, 0);
                     _ambientActive = false;
                     startScene(now, LandingScene::Takeoff, true);
                     ++_showcaseStep;
@@ -82,14 +89,14 @@ void NeoMatrixDisplay::stepShowcase(unsigned long now)
 }
 
 // 3x3 grid of every aircraft sprite, tails in the default accent.
-bool NeoMatrixDisplay::renderSpriteGallery()
+bool NeoMatrixDisplay::renderSpriteGallery(unsigned long now)
 {
-    const unsigned long now = millis();
-    if (s_galleryRequestMs)
-    {
-        s_galleryUntil     = now + s_galleryRequestMs;
-        s_galleryRequestMs = 0;
-    }
+    uint32_t req = 0;
+    portENTER_CRITICAL(&s_ipcMux);
+    req = s_galleryRequestMs;
+    s_galleryRequestMs = 0;
+    portEXIT_CRITICAL(&s_ipcMux);
+    if (req) s_galleryUntil = nonZeroDeadline(now, req);
     if (!s_galleryUntil) return false;
     if ((long)(now - s_galleryUntil) >= 0)
     {

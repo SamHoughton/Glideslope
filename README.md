@@ -183,14 +183,14 @@ reason, the feed, the weather, Wi-Fi, storage and temperature. The
 - **Landing**: when the aircraft reaches the threshold it flares, touches down
   with tyre smoke and rolls out in front of a London skyline (with the Shard's
   warning light blinking) under the living sky (below); the card then reads
-  `LANDED 27L`. It only plays
+  `Landed 27L`. It only plays
   once the aircraft is really down: low, level and at the threshold.
 - **Go-arounds**: an aircraft on final that climbs away instead of landing
   gets its own scene and a flashing `GO AROUND 27L` card, and is counted on
   the stats screen.
 - **Take-offs**: a Heathrow departure that has just left the ground gets the
   same skyline scene the other way round: it rolls, rotates and climbs out
-  under `DEPARTED 27R` and `BA117 TO JFK`.
+  under `Departed 27R` and `BA117 TO JFK`.
 - **Emergency squawks**: an aircraft in range squawking 7700 (emergency),
   7600 (radio failure) or 7500 (hijack) takes over the panel for a few seconds
   with a flashing red alert, and shows red on the map. It must be seen in two
@@ -200,7 +200,7 @@ reason, the feed, the weather, Wi-Fi, storage and temperature. The
   offline table of about 8,000 airports. A route too long for the line reads
   `From New York` when it is landing here, and scrolls otherwise.
 - **The rhythm**: between planes the board rotates through its screens (map,
-  arrivals, stats, weather, holding, globe), each switchable on the web page. A plane's card is the event: an approach flies in
+  arrivals, stats, weather, holding, globe, approach line-up), each switchable on the web page. A plane's card is the event: an approach flies in
   about two minutes before touchdown and stays until it has landed; a
   departure or overflight gets a short card. After every landing comes a
   15-second break showing the next screen in the rotation, so they all come
@@ -372,7 +372,7 @@ reason, the feed, the weather, Wi-Fi, storage and temperature. The
 - **Scanning screen** when nothing is being tracked.
 
   ![Scanning screen](docs/scanning.gif)
-- **Showcase**: a 43-second scripted tour (the button on the web page) for
+- **Showcase**: a 49-second scripted tour (the button on the web page) for
   showing the board off. While it runs the board pauses its fetches and
   hides the home marker, and each frame is time-stamped, so
   `tools/record_demo.py` records the README GIF in one clean run and
@@ -384,9 +384,10 @@ reason, the feed, the weather, Wi-Fi, storage and temperature. The
   a tap (or from a file), a log and a health page. Anything that changes the
   board needs a code the panel shows you once.
 
-Twenty aircraft sprites are chosen by ICAO type code (A320, A321, 737, A220,
-E-Jet, CRJ, 757, 767, 787, A330, A350, 777, A340, 747, A380, ATR, Q400,
-business jet, helicopter, light aircraft), shaded and painted in the
+Twenty-five aircraft sprites are chosen by ICAO type code (A319, A320, A320neo,
+A321, A321neo, 737, 737 MAX, A220, E-Jet, CRJ, 757, 767, 787, A330, A350, 777,
+777X, A340, 747, A380, ATR, Q400, business jet, helicopter, light aircraft),
+shaded and painted in the
 airline's colours for about 45 airlines (colours only, no logos); any other
 airline flies white with its logo colour on the fin. The landing and
 take-off scenes use larger versions with the gear down. Unknown types fall
@@ -548,7 +549,7 @@ and a 128×64 map: the main river or two, large lakes and parks, motorways,
 runways, aprons and approach lanes. Runways come from
 [OurAirports](https://ourairports.com/data/) (public domain) and the map from
 [OpenStreetMap](https://www.openstreetmap.org/copyright) (ODbL) via the
-Overpass API. Options: `--name` sets the panel name (12 characters),
+Overpass API. Options: `--name` sets the panel name (16 characters),
 `--center lat,lon` centres the map elsewhere (your home, say), and `--tz` can
 be left out if the `timezonefinder` package is installed.
 
@@ -580,8 +581,7 @@ airlines fly without cabin windows. Each sprite carries a beacon, a wingtip
 strobe and (at scene size) flaps, which the firmware shows when it wants
 them: the beacon flashes on the card, and the flaps are out on the approach
 and the climb-out. `python tools/sprite_gen.py sheet out.png` renders a
-preview sheet and `python tools/sprite_gen.py sheet out.png` renders a preview sheet
-and `python tools/sprite_gen.py emit` writes `firmware/display/SpriteData.h`.
+preview sheet and `python tools/sprite_gen.py emit` writes `firmware/display/SpriteData.h`.
 The helicopter and light aircraft are hand drawn in `tools/sprite_workbench.py`.
 The landing scene's London skyline is generated the same way by
 `tools/skyline_workbench.py`, the map's plane icons (three sizes, sixteen
@@ -605,7 +605,7 @@ Aircraft positions, first to answer wins:
 3. [OpenSky Network](https://opensky-network.org/), every 30 s.
 
 - [adsb.im](https://adsb.im/)'s open route database for routes, over plain
-  HTTP; registrations and types come with the positions from adsb.lol.
+  HTTP; registrations and types come with the positions from adsb.fi and adsb.lol.
 - [hexdb.io](https://hexdb.io/) (HTTPS) for routes adsb.im doesn't know,
   then OpenSky and AeroAPI if configured.
 - [aviationweather.gov](https://aviationweather.gov/) (NOAA) for Heathrow's

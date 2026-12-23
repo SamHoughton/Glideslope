@@ -11,9 +11,11 @@ namespace
 constexpr unsigned long kWatchCooldownMs    = 6UL * 60 * 60 * 1000;
 constexpr unsigned long kOverheadCooldownMs = 45UL * 60 * 1000;
 
-// Recently announced aircraft: a small fixed table, oldest replaced.
+// Recently announced aircraft: separate fixed tables so busy overhead traffic
+// cannot evict 6-hour watchlist cooldowns.
 struct Recent { uint32_t key; unsigned long ms; };
-Recent g_recent[16] = {};
+Recent g_recentWatch[8] = {};
+Recent g_recentOver[12] = {};
 
 uint32_t keyOf(const StateVector &s, bool watch)
 {
@@ -23,31 +25,38 @@ uint32_t keyOf(const StateVector &s, bool watch)
     return (k << 1 | (watch ? 1u : 0u)) | 0x80000000u;
 }
 
-bool coolingDown(uint32_t key, unsigned long now, unsigned long cooldown)
+template <size_t N>
+bool coolingDown(const Recent (&tbl)[N], uint32_t key, unsigned long now, unsigned long cooldown)
 {
-    for (const Recent &r : g_recent)
+    for (const Recent &r : tbl)
         if (r.key == key && now - r.ms < cooldown) return true;
     return false;
 }
 
-void remember(uint32_t key, unsigned long now)
+template <size_t N>
+void remember(Recent (&tbl)[N], uint32_t key, unsigned long now)
 {
-    Recent *slot = &g_recent[0];
-    for (Recent &r : g_recent)
+    Recent *empty = nullptr, *oldest = &tbl[0];
+    for (Recent &r : tbl)
     {
-        if (r.key == key) { slot = &r; break; }
-        if (now - r.ms > now - slot->ms || !r.key) slot = &r;
+        if (r.key == key) { r.ms = now; return; }
+        if (!r.key && !empty) empty = &r;
+        if (r.key && (!oldest->key || now - r.ms > now - oldest->ms)) oldest = &r;
     }
+    Recent *slot = empty ? empty : oldest;
     slot->key = key;
     slot->ms = now;
 }
 
-// Upper case without dashes or spaces, at most len - 1 characters.
+// Upper case without dashes, spaces or control characters, at most len - 1 characters.
 void norm(const char *in, char *out, size_t len)
 {
     size_t n = 0;
     for (; *in && n + 1 < len; ++in)
-        if (*in != '-' && *in != ' ') out[n++] = (char)toupper((unsigned char)*in);
+    {
+        const unsigned char c = (unsigned char)*in;
+        if (c > 0x20 && c != '-' && c != 0x7F) out[n++] = (char)toupper(c);
+    }
     out[n] = '\0';
 }
 
@@ -62,18 +71,23 @@ bool matches(const char *entry, const String &field)
 }
 }
 
-void reset() { memset(g_recent, 0, sizeof(g_recent)); }
+void reset()
+{
+    memset(g_recentWatch, 0, sizeof(g_recentWatch));
+    memset(g_recentOver, 0, sizeof(g_recentOver));
+}
 
 bool watchMatch(const char *list, const StateVector &s, char *matched, size_t len)
 {
     if (!list) return false;
+    auto isSep = [](char c) { return c == ',' || c == ' ' || c == ';' || c == '\n' || c == '\r' || c == '\t'; };
     const char *p = list;
     while (*p)
     {
-        while (*p == ',' || *p == ' ' || *p == ';' || *p == '\n') ++p;
+        while (*p && isSep(*p)) ++p;
         char raw[16];
         size_t n = 0;
-        while (*p && *p != ',' && *p != ' ' && *p != ';' && *p != '\n')
+        while (*p && !isSep(*p))
         {
             if (n + 1 < sizeof(raw)) raw[n++] = *p;
             ++p;
@@ -103,8 +117,8 @@ bool check(const std::vector<StateVector> &states, const Settings &cfg, unsigned
             char m[16];
             if (!watchMatch(cfg.watchlist, states[i], m, sizeof(m))) continue;
             const uint32_t key = keyOf(states[i], true);
-            if (coolingDown(key, nowMs, kWatchCooldownMs)) continue;
-            remember(key, nowMs);
+            if (coolingDown(g_recentWatch, key, nowMs, kWatchCooldownMs)) continue;
+            remember(g_recentWatch, key, nowMs);
             out.index = (int)i;
             out.watch = true;
             strlcpy(out.matched, m, sizeof(out.matched));
@@ -120,7 +134,8 @@ bool check(const std::vector<StateVector> &states, const Settings &cfg, unsigned
     for (size_t i = 0; i < states.size(); ++i)
     {
         const StateVector &s = states[i];
-        if (s.on_ground || isnan(s.lat) || isnan(s.lon) || isnan(s.baro_altitude) || s.baro_altitude < 60) continue;
+        if (s.on_ground || isnan(s.lat) || isnan(s.lon) || isnan(s.baro_altitude) ||
+            s.baro_altitude * 3.28084 - g_airport.elevFt < 200.0) continue;
         const float km = (float)haversineKm(cfg.home_lat, cfg.home_lon, s.lat, s.lon);
         if (km > bestKm) continue;
         if (!cfg.overhead_all)
@@ -135,25 +150,25 @@ bool check(const std::vector<StateVector> &states, const Settings &cfg, unsigned
             if (st.phase == ApproachStatus::Approach || st.phase == ApproachStatus::Landing ||
                 st.phase == ApproachStatus::Inbound) continue;
             if (ApproachModel::climbingOut(f, nullptr, 0)) continue;
-            // Being turned onto final: below 10,000 ft, coming down and
+            // Being turned onto final: below 10,000 ft AGL, coming down and
             // pointing roughly at the airport. Not lined up yet, so not an
             // approach, but not an overflight either (8.1: under the
             // downwind leg these were nearly all the "overhead" passes).
-            if (!isnan(f.vertical_rate) && f.vertical_rate < -300 && f.baro_altitude < 10000 && !isnan(f.heading))
+            if (!isnan(f.vertical_rate) && f.vertical_rate < -300 && f.baro_altitude - g_airport.elevFt < 10000 && !isnan(f.heading))
             {
                 const double dLat = g_airport.lat - s.lat;
-                const double dLon = (g_airport.lon - s.lon) * cos(s.lat * M_PI / 180.0);
+                const double dLon = wrapDeltaLon(g_airport.lon - s.lon) * cos(s.lat * M_PI / 180.0);
                 const double toAirport = fmod(atan2(dLon, dLat) * 180.0 / M_PI + 360.0, 360.0);
                 const double off = fabs(fmod(f.heading - toAirport + 540.0, 360.0) - 180.0);
                 if (off < 75) continue;
             }
         }
-        if (coolingDown(keyOf(s, false), nowMs, kOverheadCooldownMs)) continue;
+        if (coolingDown(g_recentOver, keyOf(s, false), nowMs, kOverheadCooldownMs)) continue;
         best = (int)i;
         bestKm = km;
     }
     if (best < 0) return false;
-    remember(keyOf(states[best], false), nowMs);
+    remember(g_recentOver, keyOf(states[best], false), nowMs);
     out.index = best;
     out.distKm = bestKm;
     return true;

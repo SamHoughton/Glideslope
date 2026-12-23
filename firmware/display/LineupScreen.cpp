@@ -58,6 +58,11 @@ int LineupScreen::collect(const TrafficTracker &traffic, unsigned long now, Plan
 void LineupScreen::render(FrameCanvas &c, Plane *planes, int n, uint32_t shownMs, const Sky::Look &sky)
 {
     c.clear();
+    // Filter NaN distances before sorting so std::sort always sees strict weak ordering.
+    int valid = 0;
+    for (int i = 0; i < n; ++i)
+        if (!isnan(planes[i].km)) planes[valid++] = planes[i];
+    n = valid;
     std::sort(planes, planes + n, [](const Plane &a, const Plane &b) { return a.km < b.km; });
 
     // The sky as it is, darkened so the aircraft and their labels stand out.
@@ -118,7 +123,7 @@ void LineupScreen::render(FrameCanvas &c, Plane *planes, int n, uint32_t shownMs
         // Close behind the one ahead (under a minute): its label goes past
         // its tail instead, clear of the other's.
         if (i > 0 && nx - xFor(planes[i - 1].km) < w + 2) { lx = nx + w + 1; ly = ny - h + 1; }
-        lx = min(FrameCanvas::W - 1 - Font3x5::width(p.id), lx);
+        lx = max(0, min(FrameCanvas::W - 1 - Font3x5::width(p.id), lx));
         const float edge = p.km > kMaxKm - 3 ? max(0.25f, (kMaxKm - p.km) / 3) : 1.0f;
         Font3x5::text(c, lx, max(11, ly), p.id, FrameCanvas::scale(p.colour, edge), true);
     }
@@ -126,6 +131,7 @@ void LineupScreen::render(FrameCanvas &c, Plane *planes, int n, uint32_t shownMs
     // The gaps: the time from each to the one ahead, under the ground line
     // with a bracket from one to the next; red under a minute.
     const float fade = min(1.0f, shownMs / 600.0f);
+    int lastTxEnd = -1;
     for (int i = 1; i < n; ++i)
     {
         const Plane &a = planes[i - 1], &b = planes[i];
@@ -141,7 +147,11 @@ void LineupScreen::render(FrameCanvas &c, Plane *planes, int n, uint32_t shownMs
         c.set(x1, kGroundY + 1, FrameCanvas::scale(kFaint, fade));
         const int tw = FrameCanvas::width(Fonts::Label, t);
         const int tx = max(x0, min((x0 + x1) / 2 - tw / 2, FrameCanvas::W - 1 - tw));
-        c.print(Fonts::Label, tx, kGroundY + 2, t, col);
+        if (tx > lastTxEnd)
+        {
+            c.print(Fonts::Label, tx, kGroundY + 2, t, col);
+            lastTxEnd = tx + tw;
+        }
     }
 }
 

@@ -7,13 +7,13 @@ the route globe for the card's flight. Part of NeoMatrixDisplay.
 
 bool NeoMatrixDisplay::isFreshDeparture(const FlightInfo &f) const
 {
-    if (isnan(f.baro_altitude) || f.baro_altitude > kFreshDepartureFt) return false;
+    if (isnan(f.baro_altitude) || (f.baro_altitude - g_airport.elevFt) > kFreshDepartureFt) return false;
     return ApproachModel::evaluate(f).phase == ApproachStatus::Departed;
 }
 
 // Keep the route of a card's flight for the globe, when both airports are in
 // the offline table and they are far enough apart to draw.
-void NeoMatrixDisplay::noteGlobe(const Entry &e)
+void NeoMatrixDisplay::noteGlobe(const Entry &e, unsigned long now)
 {
     const FlightInfo &f = e.flight;
     Airports::Place o, d;
@@ -27,7 +27,7 @@ void NeoMatrixDisplay::noteGlobe(const Entry &e)
     if (!Airports::shortCity(d.iata, 10, r.to, sizeof(r.to))) strlcpy(r.to, d.iata, sizeof(r.to));
     r.oLat = o.lat; r.oLon = o.lon; r.dLat = d.lat; r.dLon = d.lon;
     _globe = r;
-    refreshGlobe(millis());
+    refreshGlobe(now);
 }
 
 // The aircraft's latest position and state, while it is still the current card.
@@ -54,12 +54,12 @@ void NeoMatrixDisplay::beginNextCard(unsigned long now)
     _current    = _queue.front();
     _queue.pop_front();
     loadLogo(_current);
-    noteGlobe(_current);
+    noteGlobe(_current, now);
     _hasCurrent = true;
     _inTransition = true;
     _transStartMs = now;
     _path = FlyAcross::pathFor(_current.flight.heading, _current.flight.vertical_rate,
-                               g_config.screen_facing);
+                               _cfg.screen_facing);
     // Coming from the map with the aircraft on it: zoom in on its icon.
     _zoomFromMap = false;
     if (fromMap && !isnan(_current.flight.lat))
@@ -143,8 +143,8 @@ void NeoMatrixDisplay::renderCurrentCard(unsigned long now)
     CardRenderer::Options o;
     o.animMs      = now;
     o.dataAgeMs   = now - _current.dataMs;
-    o.border      = g_config.display_border;
-    o.spriteRight = FlyAcross::pathFor(f.heading, f.vertical_rate, g_config.screen_facing).rightward;
+    o.border      = _cfg.display_border;
+    o.spriteRight = FlyAcross::pathFor(f.heading, f.vertical_rate, _cfg.screen_facing).rightward;
     o.landed      = _current.landed;
     o.landedAt    = _current.landedAt;
     o.altFt       = _current.shownAltFt;
@@ -175,7 +175,8 @@ void NeoMatrixDisplay::noteApproachProgress(Entry &e, const ApproachStatus &st, 
     const bool recentlyFinal = e.finalMs && now - e.finalMs < kFinalMemoryMs;
     const bool climbingAway = !isnan(f.vertical_rate) && f.vertical_rate > kGoAroundClimbFpm &&
                               !isnan(f.baro_altitude) && !isnan(prevAlt) &&
-                              f.baro_altitude > prevAlt + 50 && f.baro_altitude < kGoAroundMaxFt;
+                              f.baro_altitude > prevAlt + 50 &&
+                              (f.baro_altitude - g_airport.elevFt) < kGoAroundMaxFt;
     if (recentlyFinal && !e.landingPlayed && climbingAway)
     {
         e.goAround = true;
@@ -194,7 +195,19 @@ void NeoMatrixDisplay::noteApproachProgress(Entry &e, const ApproachStatus &st, 
 void NeoMatrixDisplay::startScene(unsigned long now, LandingScene::Kind kind, bool demo)
 {
     _sceneKind      = kind;
-    _sceneSky       = (s_skyPreviewUntil && (demo || _showcaseActive)) ? Sky::preview(s_skyPreview) : _sky;
+    char skyLook[24] = "";
+    bool skyPrev = false;
+    if (demo || _showcaseActive)
+    {
+        portENTER_CRITICAL(&s_ipcMux);
+        if (s_skyPreviewUntil && (long)(now - s_skyPreviewUntil) < 0)
+        {
+            skyPrev = true;
+            strlcpy(skyLook, s_skyPreview, sizeof(skyLook));
+        }
+        portEXIT_CRITICAL(&s_ipcMux);
+    }
+    _sceneSky       = skyPrev ? Sky::preview(skyLook) : _sky;
     _landingDemo    = demo;
     _landingActive  = true;
     _landingStartMs = now;
@@ -203,10 +216,10 @@ void NeoMatrixDisplay::startScene(unsigned long now, LandingScene::Kind kind, bo
 // A landing in a strong crosswind (9.1): 20 kt across steady, or 25 with
 // the gusts, on the runway it landed on, from the latest METAR. A banner
 // after the landing, the spotter log, and the record for the strongest.
-void NeoMatrixDisplay::noteCrosswindLanding()
+void NeoMatrixDisplay::noteCrosswindLanding(unsigned long now)
 {
-    const int rwyDeg = atoi(_current.runway) * 10;
-    if (!rwyDeg || !_metar.valid || _metar.windDir < 0) return;
+    const int rwyDeg = runwayCourseDeg(_current.runway);
+    if (rwyDeg < 0 || !_metar.valid || _metar.windDir < 0) return;
     int cross = 0, tail = 0, gustCross = 0;
     Weather::components(_metar, rwyDeg, cross, tail);
     if (_metar.gustKt)
@@ -228,7 +241,7 @@ void NeoMatrixDisplay::noteCrosswindLanding()
     strlcpy(_news1, record ? "Windiest landing yet" : "Crosswind landing", sizeof(_news1));
     snprintf(_news2, sizeof(_news2), "%s %d kt", ident, worst);
     _newsStyle = 6;
-    _newsQueuedMs = millis();
+    _newsQueuedMs = now ? now : millis();
     _newsPending = true;
     if (record)
         Notify::post(Notify::Weather, 3, "dash", "Windiest landing yet", "%s landed on %s with %d kt across%s.", ident,
@@ -246,7 +259,7 @@ void NeoMatrixDisplay::startLanding(unsigned long now, bool demo)
     startScene(now, LandingScene::Landing, demo);
     Log.printf("Display: %s touchdown on %s\n", _current.flight.ident.c_str(),
                _current.runway[0] ? _current.runway : "runway");
-    if (!demo) noteCrosswindLanding();
+    if (!demo) noteCrosswindLanding(now);
 }
 
 // Returns true while the landing animation owns the panel.
@@ -299,12 +312,14 @@ bool NeoMatrixDisplay::renderLanding(unsigned long now)
     {
         const ApproachStatus s = liveStatus(now);
         const FlightInfo &f = _current.flight;
+        const double altAgl = f.baro_altitude - g_airport.elevFt;
+        const bool descendingOrFlat = isnan(f.vertical_rate) || f.vertical_rate < 100;
         const bool atThreshold = s.phase == ApproachStatus::Landing ||
                                  (s.phase == ApproachStatus::Approach && !isnan(s.distKm) && s.distKm <= 0.05f);
-        const bool reportedLow = !isnan(f.baro_altitude) && f.baro_altitude < kLandedReportFt &&
-                                 (isnan(f.vertical_rate) || f.vertical_rate < 100) &&
-                                 !isnan(s.distKm) && s.distKm < 1.5f;
-        const bool silent = now - _current.dataMs > kLandedSilentMs;
+        const bool reportedLow = !isnan(f.baro_altitude) && altAgl < kLandedReportFt &&
+                                 descendingOrFlat && !isnan(s.distKm) && s.distKm < 1.5f;
+        const bool silent = !isnan(f.baro_altitude) && altAgl < 800.0 && descendingOrFlat &&
+                            now - _current.dataMs > kLandedSilentMs;
         if (atThreshold && (reportedLow || silent))
             startLanding(now, false);
     }
@@ -324,12 +339,12 @@ bool NeoMatrixDisplay::renderLanding(unsigned long now)
     const FlightInfo &f = _current.flight;
     bool known = false;
     const AircraftSprites::Kind kind = AircraftSprites::classify(f.aircraft_code, known);
-    const bool rightward = FlyAcross::pathFor(f.heading, f.vertical_rate, g_config.screen_facing).rightward;
+    const bool rightward = FlyAcross::pathFor(f.heading, f.vertical_rate, _cfg.screen_facing).rightward;
     // Second caption line: the flight, plus where it is going for a departure.
-    static char caption[24];
+    char caption[24];
     const String &id = f.ident_iata.length() ? f.ident_iata : f.ident;
     const String &dest = f.destination.code_iata.length() ? f.destination.code_iata : f.destination.code_icao;
-    const char *destCity = g_config.route_cities ? Airports::city(f.destination) : nullptr;
+    const char *destCity = _cfg.route_cities ? Airports::city(f.destination) : nullptr;
     if (_sceneKind == LandingScene::Takeoff && dest.length() && !AirportPack::isHome(f.destination))
     {
         snprintf(caption, sizeof(caption), "%s TO %s", id.c_str(), destCity ? destCity : dest.c_str());

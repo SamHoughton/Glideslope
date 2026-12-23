@@ -3,13 +3,34 @@ Purpose: WifiProvisioner — captive-portal AP for first-boot WiFi setup.
 See WifiProvisioner.h for full usage notes.
 */
 #include "utils/WifiProvisioner.h"
+#include "utils/HttpRequest.h"
 #include "config/RuntimeConfig.h"
 #include "utils/TelnetLogger.h"
 #include <Preferences.h>
 #include <vector>
 #include <math.h>
+#include <ctype.h>
 
 static constexpr const char *kNS = "fw_wifi";
+
+static String htmlEscape(const String &s)
+{
+    String out;
+    out.reserve(s.length() + 16);
+    for (size_t i = 0; i < s.length(); ++i)
+    {
+        switch (s[i])
+        {
+            case '&':  out += "&amp;";  break;
+            case '<':  out += "&lt;";   break;
+            case '>':  out += "&gt;";   break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&#39;";  break;
+            default:   out += s[i];     break;
+        }
+    }
+    return out;
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Credential helpers
@@ -58,6 +79,8 @@ void WifiProvisioner::sendHtml(WiFiClient &c, int code, const String &html)
     const char *reason = (code == 200) ? "OK" : "Bad Request";
     c.printf("HTTP/1.1 %d %s\r\n"
              "Content-Type: text/html; charset=utf-8\r\n"
+             "X-Content-Type-Options: nosniff\r\n"
+             "X-Frame-Options: DENY\r\n"
              "Content-Length: %u\r\n"
              "Cache-Control: no-cache\r\n"
              "Connection: close\r\n\r\n",
@@ -65,12 +88,14 @@ void WifiProvisioner::sendHtml(WiFiClient &c, int code, const String &html)
     // Send in 512-byte chunks
     const char *p = html.c_str();
     size_t      rem = html.length();
-    while (rem > 0)
+    const unsigned long t0 = millis();
+    while (rem > 0 && c.connected() && millis() - t0 < 8000)
     {
         size_t chunk = rem < 512 ? rem : 512;
-        c.write((const uint8_t *)p, chunk);
-        p += chunk;
-        rem -= chunk;
+        size_t n = c.write((const uint8_t *)p, chunk);
+        if (n == 0) break;
+        p += n;
+        rem -= n;
     }
 }
 
@@ -96,10 +121,12 @@ String WifiProvisioner::urlDecode(const String &s)
         {
             out += ' ';
         }
-        else if (c == '%' && i + 2 < s.length())
+        else if (c == '%' && i + 2 < s.length() &&
+                 isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2]))
         {
             char hex[3] = { s[i + 1], s[i + 2], '\0' };
-            out += (char)strtol(hex, nullptr, 16);
+            char decoded = (char)strtol(hex, nullptr, 16);
+            if (decoded != '\0') out += decoded;
             i += 2;
         }
         else
@@ -112,13 +139,22 @@ String WifiProvisioner::urlDecode(const String &s)
 
 String WifiProvisioner::formField(const String &body, const String &key)
 {
-    String k   = key + "=";
-    int    pos = body.indexOf(k);
-    if (pos < 0) return "";
-    int start = pos + k.length();
-    int end   = body.indexOf('&', start);
-    return urlDecode(end < 0 ? body.substring(start)
-                             : body.substring(start, end));
+    String k = key + "=";
+    int pos = 0;
+    while (pos < (int)body.length())
+    {
+        int found = body.indexOf(k, pos);
+        if (found < 0) return "";
+        if (found == 0 || body[found - 1] == '&')
+        {
+            int start = found + k.length();
+            int end   = body.indexOf('&', start);
+            return urlDecode(end < 0 ? body.substring(start)
+                                     : body.substring(start, end));
+        }
+        pos = found + 1;
+    }
+    return "";
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -130,7 +166,7 @@ String WifiProvisioner::buildPage(const String &apName,
 {
     String opts;
     for (const auto &n : nets)
-        opts += "<option value=\"" + n + "\">";
+        opts += "<option value=\"" + htmlEscape(n) + "\">";
 
     return String(
         "<!DOCTYPE html><html><head>"
@@ -187,13 +223,14 @@ String WifiProvisioner::buildPage(const String &apName,
         "<input name=\"utc\" type=\"number\" step=\"0.25\" min=\"-12\" max=\"14\" value=\"0\"></div>"
         "<button type=\"submit\">Save and connect</button>"
         "</form>"
-        "<p class=\"hint\">AP: " + apName + " &bull; 192.168.4.1</p>"
+        "<p class=\"hint\">AP: " + htmlEscape(apName) + " &bull; 192.168.4.1</p>"
         "</div></body></html>"
     );
 }
 
 String WifiProvisioner::buildSavedPage(const String &ssid)
 {
+    const String safeSsid = htmlEscape(ssid);
     return String(
         "<!DOCTYPE html><html><head>"
         "<meta charset=\"utf-8\">"
@@ -211,9 +248,9 @@ String WifiProvisioner::buildSavedPage(const String &ssid)
         "</style></head>"
         "<body><div class=\"card\">"
         "<div class=\"ok\">&#10003;</div>"
-        "<h1>Connecting to " + ssid + "</h1>"
+        "<h1>Connecting to " + safeSsid + "</h1>"
         "<p>Glideslope is restarting and will join your network.<br><br>"
-        "Reconnect your device to <strong>" + ssid + "</strong> "
+        "Reconnect your device to <strong>" + safeSsid + "</strong> "
         "then browse to the Glideslope IP for the live config panel.</p>"
         "</div></body></html>"
     );
@@ -278,6 +315,7 @@ void WifiProvisioner::run(const String &apName)
 
         WiFiClient client = _server.accept();
         if (!client) { delay(5); continue; }
+        client.setTimeout(3);
 
         // ── Read request headers ──────────────────────────────────────────────
         String       raw;
@@ -292,40 +330,33 @@ void WifiProvisioner::run(const String &apName)
                 raw += (char)client.read();
                 if (raw.endsWith("\r\n\r\n"))
                     headersRead = true;
+                if (raw.length() > 4096) { client.stop(); break; }
             }
+            if (!client.connected()) break;
             if (!headersRead) delay(1);
         }
         if (!headersRead) { client.stop(); continue; }
 
         // ── Parse request line ────────────────────────────────────────────────
-        int sp1 = raw.indexOf(' ');
-        int sp2 = raw.indexOf(' ', sp1 + 1);
-        if (sp1 < 0 || sp2 < 0) { client.stop(); continue; }
-
-        String method   = raw.substring(0, sp1);
-        String fullPath = raw.substring(sp1 + 1, sp2);
-        String path     = fullPath;
-        int    qp       = path.indexOf('?');
-        if (qp >= 0) path = path.substring(0, qp);
+        HttpRequest::Line line;
+        if (!HttpRequest::parseLine(raw, line)) { client.stop(); continue; }
+        String method = line.method;
+        String path   = line.path;
 
         // ── Read POST body ────────────────────────────────────────────────────
         String body;
         if (method == "POST")
         {
-            int clIdx = raw.indexOf("Content-Length: ");
-            if (clIdx >= 0)
+            const long cl = HttpRequest::contentLength(raw);
+            if (cl > 0 && cl < 4096)
             {
-                int clEnd   = raw.indexOf("\r\n", clIdx + 16);
-                int bodyLen = raw.substring(clIdx + 16, clEnd).toInt();
-                if (bodyLen > 0 && bodyLen < 4096)
+                int bodyLen = (int)cl;
+                body.reserve(bodyLen + 1);
+                unsigned long bt = millis();
+                while ((int)body.length() < bodyLen && client.connected() && millis() - bt < 3000)
                 {
-                    body.reserve(bodyLen + 1);
-                    unsigned long bt = millis();
-                    while ((int)body.length() < bodyLen && millis() - bt < 3000)
-                    {
-                        if (client.available()) body += (char)client.read();
-                        else delay(1);
-                    }
+                    if (client.available()) body += (char)client.read();
+                    else delay(1);
                 }
             }
         }
@@ -353,13 +384,29 @@ void WifiProvisioner::run(const String &apName)
             saveCredentials(ssid, pass);
 
             // Apply location / timezone directly into g_config and save
-            if (latStr.length()) g_config.center_lat = latStr.toDouble();
-            if (lonStr.length()) g_config.center_lon = lonStr.toDouble();
-            if (radStr.length() && radStr.toFloat() > 0)
-                g_config.radius_km = radStr.toDouble();
+            RuntimeConfig next = configSnapshot();
+            if (latStr.length())
+            {
+                double v = latStr.toDouble();
+                if (isfinite(v) && v >= -89.9 && v <= 89.9) next.center_lat = v;
+            }
+            if (lonStr.length())
+            {
+                double v = lonStr.toDouble();
+                if (isfinite(v) && v >= -180.0 && v <= 180.0) next.center_lon = v;
+            }
+            if (radStr.length())
+            {
+                double v = radStr.toDouble();
+                if (isfinite(v) && v >= 1.0 && v <= 500.0) next.radius_km = v;
+            }
             if (utcStr.length())
-                g_config.utc_offset_minutes =
-                    (int32_t)roundf(utcStr.toFloat() * 60.0f);
+            {
+                float v = utcStr.toFloat();
+                if (isfinite(v) && v >= -12.0f && v <= 14.0f)
+                    next.utc_offset_minutes = (int32_t)roundf(v * 60.0f);
+            }
+            configCommit(next);
             saveConfig();
 
             Log.printf("WifiProvisioner: credentials saved (SSID: \"%s\") — restarting\n",

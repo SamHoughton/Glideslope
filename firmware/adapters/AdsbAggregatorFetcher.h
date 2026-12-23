@@ -26,6 +26,9 @@ public:
 
     // Which service answered last ("adsb.fi", "adsb.lol" or "").
     const char *lastSource() const { return _lastSource; }
+    // True when the last fetchStateVectors() dead-reckoned the prior fix instead
+    // of receiving fresh positions from a server.
+    bool carriedForward() const { return _lastCarried; }
 
     // Shortest gap between fetches adsb.lol currently tolerates. It is
     // learnt: 2 s longer after each rate-limit reply (up to 20 s), 0.5 s
@@ -50,6 +53,7 @@ public:
 
 private:
     const char *_lastSource = "";
+    bool          _lastCarried = false;
     unsigned long _restUntil[2] = {0, 0};   // millis() until which a rate-limited service is skipped
     unsigned long _gapMs = 0;            // learnt primary pacing, see minIntervalMs()
     uint8_t       _streak = 0;           // primary answers since the last change
@@ -59,5 +63,5 @@ private:
     class WiFiClientSecure *_keepTls = nullptr;   // the primary's connection, kept open (HTTP keep-alive)
     class HTTPClient       *_keepHttp = nullptr;
     bool fetchFrom(int i, const String &url, const char *name, double centerLat, double centerLon,
-                   double radiusKm, std::vector<StateVector> &out, bool mayRetry = true);
+                   double radiusKm, std::vector<StateVector> &out, bool mayRetry = true, bool updatePacing = true);
 };

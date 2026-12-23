@@ -35,7 +35,7 @@ void BootSplash::render(FrameCanvas &c, uint32_t tMs, const char *runway)
     for (int x = 0; x < FrameCanvas::W; x += 3) c.set(x, 26, kHorizon);
     for (int i = 0; i < (int)(sizeof(kStars) / sizeof(kStars[0])); ++i)
     {
-        const float k = 0.35f + 0.65f * (0.5f + 0.5f * sinf(tMs / (float)kTwinkleMs + i * 1.7f));
+        const float k = 0.35f + 0.65f * (0.5f + 0.5f * sinf((float)(fmod((double)tMs, 2.0 * M_PI * kTwinkleMs) / kTwinkleMs) + i * 1.7f));
         c.set(kStars[i][0], kStars[i][1], FrameCanvas::scale(kStar, k));
     }
 

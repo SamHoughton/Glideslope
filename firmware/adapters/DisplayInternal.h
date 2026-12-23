@@ -59,6 +59,8 @@ static constexpr uint32_t      kAnimFrameMs     = 20;                // 50 fps d
 static constexpr uint32_t      kCardFrameMs     = 50;                // 20 fps otherwise
 
 // Requests from the web task (set there, read by the display task), and state.
+// Multi-field / string IPC items are guarded by s_ipcMux.
+inline portMUX_TYPE      s_ipcMux = portMUX_INITIALIZER_UNLOCKED;
 inline volatile uint32_t s_framesDrawn = 0;
 inline volatile uint32_t s_galleryRequestMs = 0;   // set by the web task
 inline unsigned long     s_galleryUntil     = 0;
@@ -97,13 +99,32 @@ namespace
         ~Lock() { if (m) xSemaphoreGive(m); }
     };
 
-    inline uint8_t effectiveBrightness()
+    inline unsigned long nonZeroDeadline(unsigned long now, unsigned long dur)
+    {
+        const unsigned long t = now + dur;
+        return t ? t : 1UL;
+    }
+
+    // True runway course in degrees (0..359) from the loaded airport pack,
+    // falling back to runway number * 10; -1 if unknown.
+    inline int runwayCourseDeg(const char *rwy)
+    {
+        if (!rwy || !rwy[0]) return -1;
+        for (int i = 0; i < g_airport.runwayCount; ++i)
+            if (strcasecmp(g_airport.runways[i].name, rwy) == 0)
+                return ((int)lroundf(g_airport.runways[i].course) % 360 + 360) % 360;
+        if (!isdigit((unsigned char)rwy[0])) return -1;
+        const int n = atoi(rwy);
+        return (n >= 1 && n <= 36) ? (n * 10) % 360 : -1;
+    }
+
+    inline uint8_t effectiveBrightness(uint8_t dayBr, uint8_t nightBr, bool followSun)
     {
         // Screen off at night stays a clean switch; otherwise ease between the two.
-        if (g_config.night_brightness == 0 || !g_config.night_follow_sun)
-            return isNightActive() ? g_config.night_brightness : g_config.display_brightness;
+        if (nightBr == 0 || !followSun)
+            return isNightActive() ? nightBr : dayBr;
         const float k = nightLevel();
-        return (uint8_t)lroundf(g_config.display_brightness + (g_config.night_brightness - (int)g_config.display_brightness) * k);
+        return (uint8_t)lroundf(dayBr + (nightBr - (int)dayBr) * k);
     }
 
     // Ordering for "most worth showing next": aircraft on approach first, then nearest.

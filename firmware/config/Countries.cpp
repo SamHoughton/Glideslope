@@ -174,13 +174,16 @@ bool Countries::of(const char *icao, char iso[3], const char **name)
     iso[0] = 0;
     if (name) *name = "";
     if (!icao || strlen(icao) != 4) return false;
+    char u[5];
+    for (int i = 0; i < 4; ++i) u[i] = (char)toupper((unsigned char)icao[i]);
+    u[4] = '\0';
     const Row *hit = nullptr;
-    if (!strncmp(icao, "WBS", 3)) { static const Row bn{"WBS", "BN", "Brunei"}; hit = &bn; }
-    else if (!strncmp(icao, "UMKK", 4)) hit = &kOne[4];
+    if (!strncmp(u, "WBS", 3)) { static const Row bn{"WBS", "BN", "Brunei"}; hit = &bn; }
+    else if (!strncmp(u, "UMKK", 4)) hit = &kOne[4];
     for (const Row &r : kTwo)
-        if (!hit && icao[0] == r.prefix[0] && icao[1] == r.prefix[1]) hit = &r;
+        if (!hit && u[0] == r.prefix[0] && u[1] == r.prefix[1]) hit = &r;
     for (const Row &r : kOne)
-        if (!hit && icao[0] == r.prefix[0]) hit = &r;
+        if (!hit && u[0] == r.prefix[0]) hit = &r;
     if (!hit) return false;
     strlcpy(iso, hit->iso, 3);
     if (name) *name = hit->name;

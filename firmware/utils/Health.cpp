@@ -10,6 +10,8 @@
 #include <esp_system.h>
 #include <esp_attr.h>
 #include <esp_heap_caps.h>
+#include <esp_task_wdt.h>
+#include <esp_timer.h>
 #include <WiFiClient.h>
 #include <time.h>
 #include "utils/TelnetLogger.h"
@@ -53,6 +55,7 @@ namespace
 
     uint32_t      s_fetchOk = 0, s_fetchFail = 0, s_wxOk = 0, s_wxFail = 0;
     unsigned long s_lastFetchOkMs = 0, s_lastWxOkMs = 0;
+    portMUX_TYPE  s_mux = portMUX_INITIALIZER_UNLOCKED;
 
     struct Boot { uint32_t at; char why[28]; };   // Unix time, reason
     constexpr int kBoots = 8;
@@ -118,7 +121,7 @@ void Health::noteRestart(const char *why)
 
 void Health::saveBlackBox(const char *why)
 {
-    if (!Storage::mayWrite(4096, "the black box", Storage::Asked)) return;
+    if (!Storage::mayWrite(4096, "the black box", Storage::Background)) return;
     File f = LittleFS.open("/log/blackbox.txt", "w");
     if (!f) return;
     multi_heap_info_t hi;
@@ -127,7 +130,7 @@ void Health::saveBlackBox(const char *why)
     const time_t now = time(nullptr);
     struct tm lt;
     if (now > 1600000000) { localtime_r(&now, &lt); strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &lt); }
-    f.printf("%s  %s  (%s, up %lus)\n", when, why, GLIDESLOPE_VERSION, (unsigned long)(millis() / 1000));
+    f.printf("%s  %s  (%s, up %llus)\n", when, why, GLIDESLOPE_VERSION, (unsigned long long)(esp_timer_get_time() / 1000000ULL));
     f.printf("heap free %u, largest block %u, lowest %u, free blocks %u, allocated blocks %u; TLS slots free %d\n\n",
              (unsigned)hi.total_free_bytes, (unsigned)hi.largest_free_block, (unsigned)hi.minimum_free_bytes,
              (unsigned)hi.free_blocks, (unsigned)hi.allocated_blocks, (int)TlsArena::slotsFree());
@@ -145,27 +148,38 @@ void Health::writeBlackBox(WiFiClient &c)
     File f = LittleFS.open("/log/blackbox.txt", "r");
     if (!f)
     {
-        c.print("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNo self-heal restart yet.\n");
+        c.print("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nNo self-heal restart yet.\n");
         return;
     }
-    c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
+    c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
              (unsigned)f.size());
     uint8_t buf[256];
     size_t n;
-    while ((n = f.read(buf, sizeof(buf))) > 0) c.write(buf, n);
+    const unsigned long t0 = millis();
+    while ((n = f.read(buf, sizeof(buf))) > 0 && c.connected() && millis() - t0 < 8000)
+    {
+        esp_task_wdt_reset();
+        if (c.write(buf, n) == 0) break;
+    }
     f.close();
 }
 
 void Health::noteFetch(bool ok)
 {
-    if (ok) { ++s_fetchOk; s_lastFetchOkMs = millis(); }
+    const unsigned long t = millis(), now = t ? t : ~0UL;
+    portENTER_CRITICAL(&s_mux);
+    if (ok) { ++s_fetchOk; s_lastFetchOkMs = now; }
     else ++s_fetchFail;
+    portEXIT_CRITICAL(&s_mux);
 }
 
 void Health::noteWeather(bool ok)
 {
-    if (ok) { ++s_wxOk; s_lastWxOkMs = millis(); }
+    const unsigned long t = millis(), now = t ? t : ~0UL;
+    portENTER_CRITICAL(&s_mux);
+    if (ok) { ++s_wxOk; s_lastWxOkMs = now; }
     else ++s_wxFail;
+    portEXIT_CRITICAL(&s_mux);
 }
 
 void Health::loop()
@@ -185,9 +199,11 @@ void Health::loop()
     }
     if (now - s_lastSampleMs >= 60000UL || !s_lastSampleMs)
     {
-        s_lastSampleMs = now;
-        s_winFree  = min<uint32_t>(s_winFree, ESP.getFreeHeap());
-        s_winBlock = min<uint32_t>(s_winBlock, ESP.getMaxAllocHeap());
+        s_lastSampleMs = now ? now : ~0UL;
+        const uint32_t curFree = ESP.getFreeHeap(), curBlock = ESP.getMaxAllocHeap();
+        portENTER_CRITICAL(&s_mux);
+        s_winFree  = min<uint32_t>(s_winFree, curFree);
+        s_winBlock = min<uint32_t>(s_winBlock, curBlock);
         if (now - s_winStart >= kSlotMs)
         {
             const int at = (s_head + s_count) % kSlots;
@@ -198,6 +214,7 @@ void Health::loop()
             s_winFree = s_winBlock = UINT32_MAX;
             s_winStart = now;
         }
+        portEXIT_CRITICAL(&s_mux);
     }
     // The boot, with when it happened, once the clock knows.
     const time_t t = time(nullptr);
@@ -224,8 +241,8 @@ void Health::json(String &out)
     out = "";
     out.reserve(2048);
     char b[96];
-    snprintf(b, sizeof(b), "{\"version\":\"%s\",\"built\":\"%s\",\"uptime_s\":%lu,\"boot\":", GLIDESLOPE_VERSION,
-             __DATE__ " " __TIME__, millis() / 1000);
+    snprintf(b, sizeof(b), "{\"version\":\"%s\",\"built\":\"%s\",\"uptime_s\":%llu,\"boot\":", GLIDESLOPE_VERSION,
+             __DATE__ " " __TIME__, (unsigned long long)(esp_timer_get_time() / 1000000ULL));
     out += b;
     addJsonString(out, s_boot);
     out += ",\"last_reset\":";
@@ -256,6 +273,21 @@ void Health::json(String &out)
         first = false;
     }
 
+    // Snapshot ring buffer and counters atomically under s_mux so a 15-min
+    // rollover cannot desynchronize free_kb and block_kb.
+    uint8_t freeSnap[kSlots], blockSnap[kSlots];
+    uint8_t headSnap, countSnap;
+    uint32_t winFreeSnap, winBlockSnap, fetchOk, fetchFail, wxOk, wxFail;
+    unsigned long lastFetchMs, lastWxMs;
+    portENTER_CRITICAL(&s_mux);
+    memcpy(freeSnap, s_free, sizeof(freeSnap));
+    memcpy(blockSnap, s_block, sizeof(blockSnap));
+    headSnap = s_head; countSnap = s_count;
+    winFreeSnap = s_winFree; winBlockSnap = s_winBlock;
+    fetchOk = s_fetchOk; fetchFail = s_fetchFail; lastFetchMs = s_lastFetchOkMs;
+    wxOk = s_wxOk; wxFail = s_wxFail; lastWxMs = s_lastWxOkMs;
+    portEXIT_CRITICAL(&s_mux);
+
     // Memory: now, and the last 24 hours (the slot in progress last).
     snprintf(b, sizeof(b), "],\"heap\":{\"free\":%u,\"block\":%u,\"min_free\":%u,\"every_min\":15,\"free_kb\":[",
              (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getMinFreeHeap());
@@ -263,21 +295,21 @@ void Health::json(String &out)
     for (int pass = 0; pass < 2; ++pass)
     {
         if (pass) out += "],\"block_kb\":[";
-        const uint8_t *v = pass ? s_block : s_free;
-        for (int i = 0; i < s_count; ++i)
+        const uint8_t *v = pass ? blockSnap : freeSnap;
+        for (int i = 0; i < countSnap; ++i)
         {
-            snprintf(b, sizeof(b), "%s%u", i ? "," : "", (unsigned)v[(s_head + i) % kSlots]);
+            snprintf(b, sizeof(b), "%s%u", i ? "," : "", (unsigned)v[(headSnap + i) % kSlots]);
             out += b;
         }
-        const uint32_t now = pass ? min<uint32_t>(s_winBlock, ESP.getMaxAllocHeap()) : min<uint32_t>(s_winFree, ESP.getFreeHeap());
-        snprintf(b, sizeof(b), "%s%u", s_count ? "," : "", (unsigned)kb(now));
+        const uint32_t now = pass ? min<uint32_t>(winBlockSnap, ESP.getMaxAllocHeap()) : min<uint32_t>(winFreeSnap, ESP.getFreeHeap());
+        snprintf(b, sizeof(b), "%s%u", countSnap ? "," : "", (unsigned)kb(now));
         out += b;
     }
     snprintf(b, sizeof(b), "]},\"feed\":{\"ok\":%u,\"failed\":%u,\"last_ok_s\":%ld}",
-             (unsigned)s_fetchOk, (unsigned)s_fetchFail, agoS(s_lastFetchOkMs));
+             (unsigned)fetchOk, (unsigned)fetchFail, agoS(lastFetchMs));
     out += b;
     snprintf(b, sizeof(b), ",\"weather\":{\"ok\":%u,\"failed\":%u,\"last_ok_s\":%ld}",
-             (unsigned)s_wxOk, (unsigned)s_wxFail, agoS(s_lastWxOkMs));
+             (unsigned)wxOk, (unsigned)wxFail, agoS(lastWxMs));
     out += b;
     snprintf(b, sizeof(b), ",\"wifi\":{\"rssi\":%d,\"channel\":%d}", (int)WiFi.RSSI(), (int)WiFi.channel());
     out += b;

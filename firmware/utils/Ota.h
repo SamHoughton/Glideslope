@@ -40,13 +40,21 @@ namespace Ota
         const char *begin(size_t length);
         const char *write(const uint8_t *data, size_t n);   // the first call needs 36 bytes or more
         // Checks the signature and completes the install (restart to run it).
-        const char *finish(bool allowUnsigned, bool &signedRelease);
+        // When expectedTag is non-null (one-tap GitHub release), the signed
+        // image must also carry that exact release tag so a MitM cannot
+        // substitute an older signed release.
+        const char *finish(bool allowUnsigned, bool &signedRelease, const char *expectedTag = nullptr);
         void        abort();
         size_t      written() const { return _got; }
 
     private:
         FirmwareSig _sig;
         size_t      _length = 0, _got = 0;
+        uint8_t     _verMatch = 0;
+        bool        _verFound = false;
+        char        _verBuf[24] = "";
+        uint8_t     _verLen = 0;
+        void        scanVersion(const uint8_t *data, size_t n);
     };
     Writer &writer();   // the one in use (an upload and a download never overlap)
 
